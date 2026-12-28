@@ -1,6 +1,8 @@
 package com.bhumiha22.ghostroom.data.network
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import com.bhumiha22.ghostroom.data.crypto.GhostCipher
 import com.bhumiha22.ghostroom.data.crypto.KeystoreManager
@@ -38,6 +40,7 @@ import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import java.nio.ByteBuffer
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 enum class CallConnectionStatus {
@@ -49,13 +52,21 @@ enum class CallConnectionStatus {
     FAILED
 }
 
+data class IncomingCallOffer(
+    val peerId: String,
+    val video: Boolean,
+    val sdp: String
+)
+
 data class CallMediaState(
     val peerId: String = "",
     val status: CallConnectionStatus = CallConnectionStatus.IDLE,
+    val isDataOnly: Boolean = false,
     val isMuted: Boolean = false,
+    val isSpeakerOn: Boolean = false,
     val isCameraEnabled: Boolean = false,
     val isFrontCamera: Boolean = true,
-    val isRelayOnly: Boolean = true,
+    val isRelayOnly: Boolean = false,
     val isTurnConfigured: Boolean = false,
     val isDataChannelOpen: Boolean = false,
     val isFrameEncryptionActive: Boolean = false,
@@ -75,45 +86,65 @@ data class CallMediaState(
 }
 
 /**
- * Owns a single P2P WebRTC session backed by Stream WebRTC (`io.getstream:stream-webrtc-android`).
- * Security layers enforced on every call:
- * 1. SRTP AEAD AES-GCM + Encrypted RTP Header Extensions (`CryptoOptions`, SHA1-32 disabled).
- * 2. Media-frame E2EE via native WebRTC [FrameCryptor] (`AES_GCM`) keyed with an ECDH P-256 +
- *    HKDF-SHA256 room key and `discardFrameWhenCryptorNotReady = true` (fail-closed).
- * 3. Encrypted signaling (`SignalMessage.Encrypted`) over TLS `wss://`.
- * 4. Relay-only ICE transport policy default (hiding peer IP when a TURN server is configured).
+ * Full-duplex P2P WebRTC session backed by Stream WebRTC (`io.getstream:stream-webrtc-android`).
+ *
+ * Supports both:
+ * - `dataOnly = true`: lightweight zero-camera/mic E2EE DataChannel session for instant texting.
+ * - `dataOnly = false`: HD 720p30 video + echo-cancelled VoIP audio + DataChannel call session.
+ *
+ * Key correctness & security invariants:
+ * - Single negotiated bidirectional DataChannel (`id = 0, negotiated = true`) shared by both peers.
+ * - Deterministic offerer election (`localPeerId > peerId`) on `SignalMessage.Join` + glare rollback.
+ * - Queues remote ICE candidates until `setRemoteDescription` finishes so early candidates are kept.
+ * - Defaults `relayOnly = true` when a TURN server is configured, or `false` (STUN + P2P) otherwise
+ *   so two phones can connect immediately out of the box without dropping all ICE candidates.
+ * - Applies native WebRTC `FrameCryptor` (`AES_GCM`, fail-closed) + AEAD DTLS-SRTP + encrypted RTP
+ *   headers + encrypted signaling envelopes derived via P-256 ECDH + HKDF-SHA256.
  */
 class WebRtcSession(
     context: Context,
     val peerId: String,
-    private val roomId: String,
+    val roomId: String,
     private val localPeerId: String,
     private val signalingClient: SignalingClient,
     initialVideoEnabled: Boolean,
-    initialRelayOnly: Boolean = true,
+    val dataOnly: Boolean = false,
+    initialRelayOnly: Boolean? = null,
     private val peerPublicKeyB64: String? = null,
     private val iceServers: List<PeerConnection.IceServer> = buildConfiguredIceServers(context)
 ) {
     private val appContext = context.applicationContext
     private val disposed = AtomicBoolean(false)
+    private val isOfferer = localPeerId > peerId
+    private val offerInFlight = AtomicBoolean(false)
+    private val answeredJoinEcho = AtomicBoolean(false)
+    private val remoteDescriptionSet = AtomicBoolean(false)
+    private val pendingRemoteCandidates = CopyOnWriteArrayList<IceCandidate>()
+
     private val turnConfigured = iceServers.any { server ->
         server.urls.any { it.startsWith("turn:") || it.startsWith("turns:") }
     }
+    private val effectiveInitialRelayOnly = initialRelayOnly ?: turnConfigured
 
     private val _mediaState = MutableStateFlow(
         CallMediaState(
             peerId = peerId,
             status = CallConnectionStatus.CONNECTING,
-            isCameraEnabled = initialVideoEnabled,
-            isRelayOnly = initialRelayOnly,
+            isDataOnly = dataOnly,
+            isSpeakerOn = !dataOnly && initialVideoEnabled,
+            isCameraEnabled = !dataOnly && initialVideoEnabled,
+            isRelayOnly = effectiveInitialRelayOnly,
             isTurnConfigured = turnConfigured,
-            statusMessage = buildStatusHint(initialRelayOnly, turnConfigured)
+            statusMessage = buildStatusHint(effectiveInitialRelayOnly, turnConfigured, dataOnly)
         )
     )
     val mediaState: StateFlow<CallMediaState> = _mediaState.asStateFlow()
 
     private val _incomingMessages = MutableSharedFlow<String>(extraBufferCapacity = 64)
     val incomingMessages: SharedFlow<String> = _incomingMessages.asSharedFlow()
+
+    private val _incomingCall = MutableStateFlow<IncomingCallOffer?>(null)
+    val incomingCall: StateFlow<IncomingCallOffer?> = _incomingCall.asStateFlow()
 
     private var eglBase: EglBase? = null
     private var factory: PeerConnectionFactory? = null
@@ -125,74 +156,154 @@ class WebRtcSession(
     private var localVideoTrack: VideoTrack? = null
     private var videoCapturer: CameraVideoCapturer? = null
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
 
     private var frameKeyProvider: FrameCryptorKeyProvider? = null
     private val frameCryptors = mutableListOf<FrameCryptor>()
 
     init {
-        initializeEngine(initialVideoEnabled, initialRelayOnly)
+        initializeEngine(
+            initialVideoEnabled = !dataOnly && initialVideoEnabled,
+            initialRelayOnly = effectiveInitialRelayOnly
+        )
     }
 
     private fun initializeEngine(initialVideoEnabled: Boolean, initialRelayOnly: Boolean) {
         ensureFactoryInitialized(appContext)
-        val egl = runCatching { EglBase.create() }.getOrNull() ?: run {
-            _mediaState.update {
-                it.copy(
-                    status = CallConnectionStatus.FAILED,
-                    statusMessage = "Graphics context unavailable"
-                )
-            }
-            return
-        }
-        eglBase = egl
 
-        val encoderFactory = DefaultVideoEncoderFactory(egl.eglBaseContext, true, true)
-        val decoderFactory = DefaultVideoDecoderFactory(egl.eglBaseContext)
-        val pcFactory = PeerConnectionFactory.builder()
-            .setVideoEncoderFactory(encoderFactory)
-            .setVideoDecoderFactory(decoderFactory)
-            .createPeerConnectionFactory()
+        val factoryBuilder = PeerConnectionFactory.builder()
+        if (!dataOnly) {
+            val egl = runCatching { EglBase.create() }.getOrNull() ?: run {
+                _mediaState.update {
+                    it.copy(
+                        status = CallConnectionStatus.FAILED,
+                        statusMessage = "Graphics context unavailable"
+                    )
+                }
+                return
+            }
+            eglBase = egl
+            val encoderFactory = DefaultVideoEncoderFactory(egl.eglBaseContext, true, true)
+            val decoderFactory = DefaultVideoDecoderFactory(egl.eglBaseContext)
+            factoryBuilder
+                .setVideoEncoderFactory(encoderFactory)
+                .setVideoDecoderFactory(decoderFactory)
+        }
+        val pcFactory = factoryBuilder.createPeerConnectionFactory()
         factory = pcFactory
 
         val rtcConfig = buildRtcConfig(initialRelayOnly)
         val pc = pcFactory.createPeerConnection(rtcConfig, peerConnectionObserver)
         peerConnection = pc
 
-        // Derive domain-separated E2EE keys via ECDH P-256 + HKDF-SHA256 when peer key is pinned.
         setupEndToEndKeys()
 
-        val audioConstraints = MediaConstraints()
-        val aSource = pcFactory.createAudioSource(audioConstraints)
-        audioSource = aSource
-        localAudioTrack = pcFactory.createAudioTrack("ghost_audio_$localPeerId", aSource).also {
-            it.setEnabled(true)
-            val sender = pc?.addTrack(it, listOf("ghost_stream"))
-            attachSenderFrameCryptor(sender)
+        // Single negotiated bidirectional DataChannel shared by both peers.
+        val dcInit = DataChannel.Init().apply {
+            ordered = true
+            negotiated = true
+            id = 0
         }
-
-        val dcInit = DataChannel.Init().apply { ordered = true }
         pc?.createDataChannel("ghost_chat", dcInit)?.also { channel ->
             attachDataChannel(channel)
         }
 
-        if (initialVideoEnabled) {
-            startCameraInternal()
+        if (!dataOnly) {
+            val audioConstraints = MediaConstraints().apply {
+                mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+            }
+            val aSource = pcFactory.createAudioSource(audioConstraints)
+            audioSource = aSource
+            localAudioTrack = pcFactory.createAudioTrack("ghost_audio_$localPeerId", aSource).also {
+                it.setEnabled(true)
+                val sender = pc?.addTrack(it, listOf("ghost_stream"))
+                attachSenderFrameCryptor(sender)
+            }
+
+            if (initialVideoEnabled) {
+                startCameraInternal()
+            }
+
+            configureAudioRouting(speakerOn = initialVideoEnabled)
         }
 
         _mediaState.update {
             it.copy(
-                eglBaseContext = egl.eglBaseContext,
+                eglBaseContext = eglBase?.eglBaseContext,
                 localVideoTrack = localVideoTrack,
                 isCameraEnabled = localVideoTrack != null
             )
         }
 
-        runCatching {
-            val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            @Suppress("DEPRECATION")
-            audioManager.isSpeakerphoneOn = initialVideoEnabled
+        // Send Join the instant the signaling WebSocket opens (never before!).
+        signalingClient.setOnOpenListener {
+            sendJoinSignal()
         }
+    }
+
+    fun sendJoinSignal() {
+        val localPubB64 = runCatching {
+            KeystoreManager.getOrCreateIdentityPublicKeyBase64(appContext)
+        }.getOrDefault("")
+        val localName = runCatching {
+            KeystoreManager.getLocalDisplayName(appContext)
+        }.getOrDefault("")
+        signalingClient.send(
+            SignalMessage.Join(
+                roomId = roomId,
+                senderId = localPeerId,
+                publicKeyB64 = localPubB64,
+                displayName = localName,
+                dataOnly = dataOnly
+            )
+        )
+    }
+
+    fun createAndSendOffer(video: Boolean = !dataOnly && _mediaState.value.isCameraEnabled) {
+        val pc = peerConnection ?: return
+        if (disposed.get()) return
+        if (!offerInFlight.compareAndSet(false, true)) return
+
+        val constraints = MediaConstraints().apply {
+            if (!dataOnly) {
+                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
+            }
+        }
+
+        pc.createOffer(object : SimpleSdpObserver() {
+            override fun onCreateSuccess(desc: SessionDescription?) {
+                desc ?: run {
+                    offerInFlight.set(false)
+                    return
+                }
+                pc.setLocalDescription(object : SimpleSdpObserver() {
+                    override fun onSetSuccess() {
+                        offerInFlight.set(false)
+                        signalingClient.send(
+                            SignalMessage.Offer(
+                                roomId = roomId,
+                                senderId = localPeerId,
+                                sdp = desc.description,
+                                video = video,
+                                dataOnly = dataOnly
+                            )
+                        )
+                    }
+
+                    override fun onSetFailure(error: String?) {
+                        offerInFlight.set(false)
+                    }
+                }, desc)
+            }
+
+            override fun onCreateFailure(error: String?) {
+                offerInFlight.set(false)
+            }
+        }, constraints)
     }
 
     private fun setupEndToEndKeys() {
@@ -208,30 +319,33 @@ class WebRtcSession(
             signalingClient.setEncryptionKey(signalingKey)
             GhostCipher.zeroize(signalingKey)
 
-            val mediaFrameKey = GhostCipher.deriveDomainKey(sharedSecret, roomId, "media-frame", pairSalt)
-            val provider = FrameCryptorFactory.createFrameCryptorKeyProvider(
-                true,                           // sharedKey (symmetric 1-on-1 ECDH key)
-                pairSalt.copyOf(16),            // ratchetSalt
-                16,                             // ratchetWindowSize
-                ByteArray(0),                   // uncryptedMagicBytes
-                -1,                             // failureTolerance (never bypass encryption)
-                16,                             // keyRingSize
-                true                            // discardFrameWhenCryptorNotReady (fail-closed)
-            )
-            val installed = provider.setSharedKey(0, mediaFrameKey)
-            GhostCipher.zeroize(sharedSecret, pairSalt, mediaFrameKey)
+            if (!dataOnly) {
+                val mediaFrameKey = GhostCipher.deriveDomainKey(sharedSecret, roomId, "media-frame", pairSalt)
+                val provider = FrameCryptorFactory.createFrameCryptorKeyProvider(
+                    true,
+                    pairSalt.copyOf(16),
+                    16,
+                    ByteArray(0),
+                    -1,
+                    16,
+                    true
+                )
+                val installed = provider.setSharedKey(0, mediaFrameKey)
+                GhostCipher.zeroize(mediaFrameKey)
 
-            if (installed) {
-                frameKeyProvider = provider
-                _mediaState.update {
-                    it.copy(
-                        isFrameEncryptionActive = true,
-                        frameEncryptionStatus = "E2EE FrameCryptor AES-GCM + DTLS-SRTP"
-                    )
+                if (installed) {
+                    frameKeyProvider = provider
+                    _mediaState.update {
+                        it.copy(
+                            isFrameEncryptionActive = true,
+                            frameEncryptionStatus = "E2EE FrameCryptor AES-GCM + DTLS-SRTP"
+                        )
+                    }
+                } else {
+                    provider.dispose()
                 }
-            } else {
-                provider.dispose()
             }
+            GhostCipher.zeroize(sharedSecret, pairSalt)
         }
     }
 
@@ -320,7 +434,6 @@ class WebRtcSession(
 
         override fun onIceCandidate(candidate: IceCandidate?) {
             candidate ?: return
-            // Strictly drop non-relay ICE candidates when relay-only IP shield is enabled.
             if (_mediaState.value.isRelayOnly && !candidate.sdp.contains(" typ relay")) {
                 return
             }
@@ -398,13 +511,22 @@ class WebRtcSession(
         _mediaState.update { it.copy(isMuted = muted) }
     }
 
+    fun setSpeakerOn(enabled: Boolean) {
+        runCatching {
+            val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = enabled
+        }
+        _mediaState.update { it.copy(isSpeakerOn = enabled) }
+    }
+
     fun setCameraEnabled(enabled: Boolean) {
-        if (disposed.get()) return
+        if (disposed.get() || dataOnly) return
         if (enabled) {
             if (videoCapturer == null) {
                 startCameraInternal()
             } else {
-                runCatching { videoCapturer?.startCapture(640, 480, 24) }
+                runCatching { videoCapturer?.startCapture(1280, 720, 30) }
                 localVideoTrack?.setEnabled(true)
             }
         } else {
@@ -437,51 +559,154 @@ class WebRtcSession(
         _mediaState.update {
             it.copy(
                 isRelayOnly = relayOnly,
-                statusMessage = buildStatusHint(relayOnly, turnConfigured)
+                statusMessage = buildStatusHint(relayOnly, turnConfigured, dataOnly)
             )
         }
+        // Trigger ICE restart offer if this peer is the offerer and already connected/negotiating.
+        if (isOfferer && pc?.remoteDescription != null) {
+            createAndSendOffer()
+        }
+    }
+
+    fun clearIncomingCall() {
+        _incomingCall.value = null
     }
 
     fun handleRemoteSignal(message: SignalMessage) {
         val pc = peerConnection ?: return
         when (message) {
-            is SignalMessage.Offer -> {
-                pc.setRemoteDescription(
-                    SimpleSdpObserver(),
-                    SessionDescription(SessionDescription.Type.OFFER, message.sdp)
-                )
-                pc.createAnswer(object : SimpleSdpObserver() {
-                    override fun onCreateSuccess(desc: SessionDescription?) {
-                        desc ?: return
-                        pc.setLocalDescription(SimpleSdpObserver(), desc)
-                        signalingClient.send(
-                            SignalMessage.Answer(roomId, localPeerId, desc.description)
-                        )
-                    }
-                }, MediaConstraints())
+            is SignalMessage.Join -> {
+                if (message.senderId == localPeerId) return
+                // If peer joins requesting an audio/video call while we're in data-only mode,
+                // let the offerer initiate or echo Join so both sides synchronize.
+                if (isOfferer && (!message.dataOnly || dataOnly)) {
+                    createAndSendOffer(video = !dataOnly && _mediaState.value.isCameraEnabled)
+                } else if (answeredJoinEcho.compareAndSet(false, true)) {
+                    sendJoinSignal()
+                }
             }
+
+            is SignalMessage.Offer -> {
+                // If we are in text-only chat and receive a voice/video call offer, notify UI.
+                if (dataOnly && !message.dataOnly) {
+                    _incomingCall.value = IncomingCallOffer(
+                        peerId = message.senderId,
+                        video = message.video,
+                        sdp = message.sdp
+                    )
+                    return
+                }
+                acceptOfferAndAnswer(pc, message.sdp)
+            }
+
             is SignalMessage.Answer -> {
                 pc.setRemoteDescription(
-                    SimpleSdpObserver(),
+                    object : SimpleSdpObserver() {
+                        override fun onSetSuccess() {
+                            remoteDescriptionSet.set(true)
+                            flushPendingCandidates(pc)
+                        }
+                    },
                     SessionDescription(SessionDescription.Type.ANSWER, message.sdp)
                 )
             }
+
             is SignalMessage.IceCandidate -> {
                 if (_mediaState.value.isRelayOnly && !message.candidate.contains(" typ relay")) {
                     return
                 }
-                pc.addIceCandidate(
-                    IceCandidate(message.sdpMid, message.sdpMLineIndex, message.candidate)
-                )
+                val candidate = IceCandidate(message.sdpMid, message.sdpMLineIndex, message.candidate)
+                if (remoteDescriptionSet.get()) {
+                    pc.addIceCandidate(candidate)
+                } else {
+                    pendingRemoteCandidates += candidate
+                }
             }
-            is SignalMessage.Hangup -> hangup()
-            is SignalMessage.Join, is SignalMessage.Encrypted -> Unit
+
+            is SignalMessage.Hangup -> {
+                _incomingCall.value = null
+                if (!dataOnly) {
+                    hangup(notifyPeer = false)
+                }
+            }
+
+            is SignalMessage.Encrypted -> Unit
         }
     }
 
-    fun hangup() {
+    fun applyAcceptedOffer(sdp: String) {
+        val pc = peerConnection ?: return
+        acceptOfferAndAnswer(pc, sdp)
+    }
+
+    private fun acceptOfferAndAnswer(pc: PeerConnection, sdp: String) {
+        val setRemoteAndAnswer = {
+            pc.setRemoteDescription(
+                object : SimpleSdpObserver() {
+                    override fun onSetSuccess() {
+                        remoteDescriptionSet.set(true)
+                        flushPendingCandidates(pc)
+                        pc.createAnswer(object : SimpleSdpObserver() {
+                            override fun onCreateSuccess(desc: SessionDescription?) {
+                                desc ?: return
+                                pc.setLocalDescription(SimpleSdpObserver(), desc)
+                                signalingClient.send(
+                                    SignalMessage.Answer(roomId, localPeerId, desc.description)
+                                )
+                            }
+                        }, MediaConstraints())
+                    }
+                },
+                SessionDescription(SessionDescription.Type.OFFER, sdp)
+            )
+        }
+
+        // Glare resolution: lower peerId rolls back local offer before accepting peer's offer.
+        if (pc.signalingState() == PeerConnection.SignalingState.HAVE_LOCAL_OFFER && !isOfferer) {
+            pc.setLocalDescription(
+                object : SimpleSdpObserver() {
+                    override fun onSetSuccess() {
+                        offerInFlight.set(false)
+                        setRemoteAndAnswer()
+                    }
+                },
+                SessionDescription(SessionDescription.Type.ROLLBACK, "")
+            )
+        } else {
+            setRemoteAndAnswer()
+        }
+    }
+
+    private fun flushPendingCandidates(pc: PeerConnection) {
+        val queued = pendingRemoteCandidates.toList()
+        pendingRemoteCandidates.clear()
+        queued.forEach { runCatching { pc.addIceCandidate(it) } }
+    }
+
+    private fun configureAudioRouting(speakerOn: Boolean) {
         runCatching {
-            signalingClient.send(SignalMessage.Hangup(roomId = roomId, senderId = localPeerId))
+            val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setAudioAttributes(attrs)
+                .setOnAudioFocusChangeListener { }
+                .build()
+            audioFocusRequest = request
+            audioManager.requestAudioFocus(request)
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = speakerOn
+        }
+    }
+
+    fun hangup(notifyPeer: Boolean = true) {
+        if (notifyPeer) {
+            runCatching {
+                signalingClient.send(SignalMessage.Hangup(roomId = roomId, senderId = localPeerId))
+            }
         }
         _mediaState.update { it.copy(status = CallConnectionStatus.ENDED) }
         dispose()
@@ -529,9 +754,13 @@ class WebRtcSession(
         runCatching { eglBase?.release() }
         eglBase = null
         runCatching { signalingClient.disconnect() }
-        runCatching {
-            val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            audioManager.mode = AudioManager.MODE_NORMAL
+        if (!dataOnly) {
+            runCatching {
+                val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+                audioFocusRequest = null
+                audioManager.mode = AudioManager.MODE_NORMAL
+            }
         }
     }
 
@@ -546,7 +775,7 @@ class WebRtcSession(
         val helper = SurfaceTextureHelper.create("GhostCaptureThread", egl.eglBaseContext)
         val source = pcFactory.createVideoSource(false)
         capturer.initialize(helper, appContext, source.capturerObserver)
-        runCatching { capturer.startCapture(640, 480, 24) }
+        runCatching { capturer.startCapture(1280, 720, 30) }
 
         val track = pcFactory.createVideoTrack("ghost_video_$localPeerId", source)
         track.setEnabled(true)
@@ -586,10 +815,16 @@ class WebRtcSession(
             }
         }
 
-        private fun buildStatusHint(relayOnly: Boolean, turnConfigured: Boolean): String = when {
+        private fun buildStatusHint(
+            relayOnly: Boolean,
+            turnConfigured: Boolean,
+            dataOnly: Boolean
+        ): String = when {
+            dataOnly && relayOnly && turnConfigured -> "E2EE Chat • TURN Relay"
+            dataOnly -> "E2EE Chat • Direct P2P"
             relayOnly && turnConfigured -> "Relay-only TURN shield (IP hidden)"
-            relayOnly && !turnConfigured -> "Relay-only on (add TURN server in Settings)"
-            else -> "Direct P2P + DTLS-SRTP"
+            relayOnly && !turnConfigured -> "Relay-only on (add TURN server to connect)"
+            else -> "Direct P2P • DTLS-SRTP + FrameCryptor"
         }
 
         private fun buildConfiguredIceServers(context: Context): List<PeerConnection.IceServer> {
@@ -602,6 +837,7 @@ class WebRtcSession(
                 servers += builder.createIceServer()
             }
             servers += PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
+            servers += PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer()
             return servers
         }
     }
@@ -610,6 +846,9 @@ class WebRtcSession(
 object WebRtcSessionHolder {
     @Volatile
     private var activeSession: WebRtcSession? = null
+
+    @Volatile
+    private var pendingIncomingOfferSdp: String? = null
 
     fun current(): WebRtcSession? = activeSession
 
@@ -621,7 +860,18 @@ object WebRtcSessionHolder {
         activeSession = session
     }
 
+    fun stashPendingOfferSdp(sdp: String?) {
+        pendingIncomingOfferSdp = sdp
+    }
+
+    fun consumePendingOfferSdp(): String? {
+        val value = pendingIncomingOfferSdp
+        pendingIncomingOfferSdp = null
+        return value
+    }
+
     fun clearAndDispose() {
+        pendingIncomingOfferSdp = null
         val session = activeSession
         activeSession = null
         session?.dispose()

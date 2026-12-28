@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
@@ -80,12 +82,14 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.bhumiha22.ghostroom.data.crypto.GhostCipher
 import com.bhumiha22.ghostroom.data.crypto.KeyVerificationStatus
 import com.bhumiha22.ghostroom.data.crypto.KeystoreManager
 import com.bhumiha22.ghostroom.data.crypto.PeerFingerprint
 import com.bhumiha22.ghostroom.data.local.GhostDatabase
 import com.bhumiha22.ghostroom.data.local.PeerEntity
 import com.bhumiha22.ghostroom.data.network.PairingInvite
+import com.bhumiha22.ghostroom.data.network.SignalingClient
 import com.bhumiha22.ghostroom.ui.theme.GhostAmber
 import com.bhumiha22.ghostroom.ui.theme.GhostAmberContainer
 import com.bhumiha22.ghostroom.ui.theme.GhostBg
@@ -107,11 +111,12 @@ import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.UUID
 import java.util.concurrent.Executors
 
 private data class PendingPairingVerification(
     val invite: PairingInvite,
+    val sharedRoomId: String,
+    val resolvedSignalingUrl: String,
     val status: KeyVerificationStatus,
     val safetyNumber: String,
     val previousKeyFingerprint: String?,
@@ -119,14 +124,18 @@ private data class PendingPairingVerification(
 )
 
 /**
- * QR pairing and out-of-band identity verification screen.
- * Displays local Safety Number (`PeerFingerprint.computeSafetyNumber`), accepts/scans a peer's
- * public key + room invite payload, evaluates key continuity via `PeerFingerprint.evaluateKeyChange`,
- * and blocks trust with a non-dismissible AlertDialog when `KeyVerificationStatus.CHANGED`.
+ * QR pairing, shareable invite link (`ghostroom://pair?data=...`), and out-of-band Safety Number
+ * verification screen.
+ *
+ * Always derives the exact same deterministic [GhostCipher.deriveDeterministicRoomId] from both
+ * peers' sorted public keys so Phone A and Phone B join the identical signaling room regardless
+ * of who sends or scans first.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QrPairingScreen(
+    initialInviteRaw: String? = null,
+    onConsumeInitialInvite: () -> Unit = {},
     onBack: () -> Unit,
     onPeerReady: (peerId: String) -> Unit
 ) {
@@ -138,23 +147,21 @@ fun QrPairingScreen(
     val localPublicKeyB64 = remember(context) { KeystoreManager.getOrCreateIdentityPublicKeyBase64(context) }
     val localDisplayName = remember(context) { KeystoreManager.getLocalDisplayName(context) }
     val signalingUrl = remember(context) { KeystoreManager.getSignalingUrl(context) }
-    val generatedRoomId = remember { "rm-" + UUID.randomUUID().toString().take(8) }
 
-    val localInvite = remember(localPeerId, localPublicKeyB64, localDisplayName, signalingUrl, generatedRoomId) {
+    val localInvite = remember(localPeerId, localPublicKeyB64, localDisplayName, signalingUrl) {
         PairingInvite(
             peerId = localPeerId,
             displayName = localDisplayName,
             publicKeyB64 = localPublicKeyB64,
-            roomId = generatedRoomId,
+            roomId = "",
             signalingUrl = signalingUrl
         )
     }
-    val localInviteJson = remember(localInvite) { localInvite.toJsonString() }
-    val localQrBitmap = remember(localInviteJson) { generateQrBitmap(localInviteJson, 560) }
+    val localShareLink = remember(localInvite) { localInvite.toShareLink() }
+    val localQrBitmap = remember(localShareLink) { generateQrBitmap(localShareLink, 560) }
     val localShortFingerprint = remember(localPublicKeyBytes) {
         PeerFingerprint.computeShortFingerprint(localPublicKeyBytes)
     }
-    // Display a deterministic local safety number preview (recomputed against peer key once scanned).
     val localSelfSafetyNumber = remember(localPublicKeyBytes) {
         PeerFingerprint.computeSafetyNumber(localPublicKeyBytes, localPublicKeyBytes)
     }
@@ -181,7 +188,7 @@ fun QrPairingScreen(
             scannerVisible = true
         } else {
             isError = true
-            statusFeedback = "Camera permission declined. Paste the peer invite JSON manually."
+            statusFeedback = "Camera permission declined. Paste the invite link manually."
         }
     }
 
@@ -189,13 +196,13 @@ fun QrPairingScreen(
         val parsed = PairingInvite.fromRaw(raw)
         if (parsed.isFailure) {
             isError = true
-            statusFeedback = "Invalid invite payload: ${parsed.exceptionOrNull()?.message}"
+            statusFeedback = "Invalid invite link or payload: ${parsed.exceptionOrNull()?.message}"
             return
         }
         val invite = parsed.getOrThrow()
         if (invite.peerId == localPeerId) {
             isError = true
-            statusFeedback = "That invite belongs to this device."
+            statusFeedback = "That invite link belongs to this device."
             return
         }
         scannerVisible = false
@@ -210,22 +217,34 @@ fun QrPairingScreen(
                 receivedPublicKeyB64 = invite.publicKeyB64,
                 previouslyVerified = previouslyVerified
             )
+            val remotePubBytes = PeerFingerprint.decodeKeySafe(invite.publicKeyB64)
+            // Deterministic shared room ID computed identically on both phones.
+            val deterministicRoomId = GhostCipher.deriveDeterministicRoomId(
+                localPublicKeyBytes,
+                remotePubBytes
+            )
+            // Auto-adopt sender's real wss:// signaling server if local URL is still placeholder.
+            val incomingSignalUrl = invite.signalingUrl.trim()
+            val resolvedSignalUrl = when {
+                incomingSignalUrl.startsWith("wss://") && !SignalingClient.isPlaceholderUrl(incomingSignalUrl) -> {
+                    if (SignalingClient.isPlaceholderUrl(signalingUrl)) {
+                        runCatching { KeystoreManager.setSignalingUrl(context, incomingSignalUrl) }
+                    }
+                    incomingSignalUrl
+                }
+                else -> signalingUrl
+            }
+
             val safetyNumber = PeerFingerprint.computeSafetyNumber(
                 localPublicKeyB64 = localPublicKeyB64,
                 remotePublicKeyB64 = invite.publicKeyB64
             )
             val prevFp = expectedKeyB64?.let { keyB64 ->
-                val bytes = runCatching { java.util.Base64.getDecoder().decode(keyB64) }
-                    .getOrElse { keyB64.toByteArray(Charsets.UTF_8) }
+                val bytes = PeerFingerprint.decodeKeySafe(keyB64)
                 PeerFingerprint.computeShortFingerprint(bytes)
             }
-            val receivedFp = PeerFingerprint.computeShortFingerprint(
-                runCatching { java.util.Base64.getDecoder().decode(invite.publicKeyB64) }
-                    .getOrElse { invite.publicKeyB64.toByteArray(Charsets.UTF_8) }
-            )
+            val receivedFp = PeerFingerprint.computeShortFingerprint(remotePubBytes)
 
-            // If key changed, immediately mark the persisted peer record as CHANGED so the ChatScreen
-            // top banner also stays active if the user cancels re-verification.
             if (keyStatus == KeyVerificationStatus.CHANGED && existingPeer != null) {
                 withContext(Dispatchers.IO) {
                     GhostDatabase.getInstance(context).peerDao().updateVerification(
@@ -240,11 +259,21 @@ fun QrPairingScreen(
             statusFeedback = null
             pendingVerification = PendingPairingVerification(
                 invite = invite,
+                sharedRoomId = deterministicRoomId,
+                resolvedSignalingUrl = resolvedSignalUrl,
                 status = keyStatus,
                 safetyNumber = safetyNumber,
                 previousKeyFingerprint = prevFp,
                 receivedKeyFingerprint = receivedFp
             )
+        }
+    }
+
+    LaunchedEffect(initialInviteRaw) {
+        if (!initialInviteRaw.isNullOrBlank()) {
+            manualInput = initialInviteRaw
+            inspectInvitePayload(initialInviteRaw)
+            onConsumeInitialInvite()
         }
     }
 
@@ -260,8 +289,8 @@ fun QrPairingScreen(
                     peerId = pending.invite.peerId,
                     displayName = pending.invite.displayName.ifBlank { pending.invite.peerId },
                     publicKeyB64 = pending.invite.publicKeyB64,
-                    roomId = pending.invite.roomId,
-                    signalingUrl = pending.invite.signalingUrl.ifBlank { signalingUrl },
+                    roomId = pending.sharedRoomId,
+                    signalingUrl = pending.resolvedSignalingUrl,
                     safetyNumber = pending.safetyNumber,
                     keyStatus = targetStatus.name,
                     verifiedAtMs = if (markVerified) System.currentTimeMillis() else null,
@@ -274,7 +303,6 @@ fun QrPairingScreen(
         }
     }
 
-    // Blocking AlertDialog when peer identity key changed!
     pendingVerification?.let { pending ->
         if (pending.status == KeyVerificationStatus.CHANGED) {
             AlertDialog(
@@ -302,7 +330,7 @@ fun QrPairingScreen(
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
-                            text = "${pending.invite.displayName}'s identity key does not match the pinned key. This could mean a device reinstall or a man-in-the-middle interception.",
+                            text = "${pending.invite.displayName}'s identity key changed. This may mean a reinstall or an interception attempt.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = GhostTextPrimary
                         )
@@ -326,10 +354,6 @@ fun QrPairingScreen(
                                 )
                             }
                         }
-                        Text(
-                            text = "Compare this new Safety Number out-of-band before trusting:",
-                            style = MaterialTheme.typography.bodyMedium
-                        )
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = GhostAmberContainer,
@@ -387,7 +411,7 @@ fun QrPairingScreen(
                         text = if (pending.status == KeyVerificationStatus.VERIFIED) {
                             "Verified Peer Key Match"
                         } else {
-                            "Verify Safety Number"
+                            "Add ${pending.invite.displayName}"
                         },
                         color = GhostTextPrimary
                     )
@@ -395,15 +419,17 @@ fun QrPairingScreen(
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
-                            text = "Peer: ${pending.invite.displayName} (${pending.invite.peerId})",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = GhostTextPrimary
-                        )
-                        Text(
-                            text = "Room: ${pending.invite.roomId}",
+                            text = "Shared E2EE Room: ${pending.sharedRoomId}",
                             style = MaterialTheme.typography.labelMedium,
                             color = GhostTextSecondary
                         )
+                        if (SignalingClient.isPlaceholderUrl(pending.resolvedSignalingUrl)) {
+                            Text(
+                                text = "Tip: Set your live wss:// signaling server in Shield Settings to connect over the internet.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = GhostAmber
+                            )
+                        }
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = GhostEmeraldContainer,
@@ -429,7 +455,7 @@ fun QrPairingScreen(
                             contentColor = GhostBg
                         )
                     ) {
-                        Text("Trust & Open Chat", fontWeight = FontWeight.SemiBold)
+                        Text("Trust & Start Chat", fontWeight = FontWeight.SemiBold)
                     }
                 },
                 dismissButton = {
@@ -460,7 +486,7 @@ fun QrPairingScreen(
                         )
                     }
                 },
-                title = { Text("Pair & Verify", style = MaterialTheme.typography.titleLarge) }
+                title = { Text("Share Link & Pair", style = MaterialTheme.typography.titleLarge) }
             )
         }
     ) { innerPadding ->
@@ -472,7 +498,6 @@ fun QrPairingScreen(
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Local invite QR card
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = GhostSurface,
@@ -484,7 +509,7 @@ fun QrPairingScreen(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
-                        text = "Your Pairing Invite",
+                        text = "Your Invite Link & QR",
                         style = MaterialTheme.typography.titleMedium
                     )
                     Spacer(Modifier.height(4.dp))
@@ -510,64 +535,77 @@ fun QrPairingScreen(
                     }
                     Spacer(Modifier.height(14.dp))
                     Text(
-                        text = "Local Identity Fingerprint",
-                        style = MaterialTheme.typography.labelSmall
-                    )
-                    Text(
-                        text = localShortFingerprint,
+                        text = "Identity Fingerprint: $localShortFingerprint",
                         fontFamily = FontFamily.Monospace,
-                        style = MaterialTheme.typography.labelMedium,
+                        style = MaterialTheme.typography.labelSmall,
                         color = GhostEmerald
                     )
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = "Safety Number (local key)",
-                        style = MaterialTheme.typography.labelSmall
-                    )
+                    Spacer(Modifier.height(8.dp))
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = GhostBg,
                         border = BorderStroke(1.dp, GhostOutline),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 4.dp)
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
                             text = localSelfSafetyNumber,
                             fontFamily = FontFamily.Monospace,
-                            style = MaterialTheme.typography.labelMedium,
+                            style = MaterialTheme.typography.labelSmall,
                             color = GhostTextPrimary,
                             textAlign = TextAlign.Center,
                             modifier = Modifier.padding(10.dp)
                         )
                     }
                     Spacer(Modifier.height(12.dp))
-                    OutlinedButton(
-                        onClick = {
-                            val clipboard =
-                                context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            clipboard.setPrimaryClip(
-                                ClipData.newPlainText("GhostRoom Invite", localInviteJson)
-                            )
-                            isError = false
-                            statusFeedback = "Copied local invite payload to clipboard."
-                        },
-                        border = BorderStroke(1.dp, GhostOutline),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = GhostEmerald)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ContentCopy,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text("Copy Invite Payload")
+                        Button(
+                            onClick = {
+                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(
+                                        Intent.EXTRA_TEXT,
+                                        "Add me on GhostRoom (E2EE chat & calls):\n$localShareLink"
+                                    )
+                                }
+                                context.startActivity(Intent.createChooser(sendIntent, "Share GhostRoom Link"))
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = GhostEmerald,
+                                contentColor = GhostBg
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Share Link", fontWeight = FontWeight.SemiBold)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val clipboard =
+                                    context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                clipboard.setPrimaryClip(
+                                    ClipData.newPlainText("GhostRoom Invite Link", localShareLink)
+                                )
+                                isError = false
+                                statusFeedback = "Copied ghostroom:// link to clipboard."
+                            },
+                            border = BorderStroke(1.dp, GhostOutline),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = GhostEmerald),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Copy Link")
+                        }
                     }
                 }
             }
 
-            // Camera QR scanner section
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = GhostSurface,
@@ -584,7 +622,7 @@ fun QrPairingScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Scan or Import Peer",
+                            text = "Scan or Paste Friend's Link",
                             style = MaterialTheme.typography.titleMedium
                         )
                         Button(
@@ -627,7 +665,7 @@ fun QrPairingScreen(
                     OutlinedTextField(
                         value = manualInput,
                         onValueChange = { manualInput = it },
-                        label = { Text("Paste peer invite JSON or ghostroom:// link") },
+                        label = { Text("Paste ghostroom://pair?data=... link") },
                         minLines = 3,
                         maxLines = 5,
                         colors = OutlinedTextFieldDefaults.colors(
@@ -653,7 +691,7 @@ fun QrPairingScreen(
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Evaluate Peer Key", fontWeight = FontWeight.SemiBold)
+                        Text("Add Contact & Start Chat", fontWeight = FontWeight.SemiBold)
                     }
 
                     if (statusFeedback != null) {

@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.bhumiha22.ghostroom.data.crypto.GhostCipher
 import com.bhumiha22.ghostroom.data.crypto.KeystoreManager
 import com.bhumiha22.ghostroom.data.local.GhostDatabase
 import com.bhumiha22.ghostroom.data.network.CallConnectionStatus
@@ -34,10 +35,6 @@ class CallViewModel(
     private val _peerDisplayName = MutableStateFlow(peerId)
     private val _durationSec = MutableStateFlow(0L)
 
-    /**
-     * Collects [WebRtcSessionHolder.current()?.mediaState] with a safe idle fallback when no
-     * call session is active.
-     */
     val mediaState: StateFlow<CallMediaState> = combine(
         _session.flatMapLatest { session ->
             session?.mediaState ?: flowOf(CallMediaState.idle(peerId))
@@ -67,7 +64,6 @@ class CallViewModel(
             }
         }
 
-        // Keep session pointer synced if CallForegroundService ends/replaces the session.
         viewModelScope.launch {
             while (true) {
                 val latest = WebRtcSessionHolder.current()
@@ -85,6 +81,7 @@ class CallViewModel(
     fun ensureSessionStarted(context: Context, initialVideoEnabled: Boolean) {
         val existing = WebRtcSessionHolder.current()
         if (existing != null && existing.peerId == peerId &&
+            !existing.dataOnly &&
             existing.mediaState.value.status != CallConnectionStatus.ENDED
         ) {
             _session.value = existing
@@ -97,12 +94,20 @@ class CallViewModel(
             } else {
                 null
             }
-            val roomId = peer?.roomId ?: "room-$peerId"
-            val signalingUrl = peer?.signalingUrl ?: KeystoreManager.getSignalingUrl(appContext)
+            val localPub = KeystoreManager.getOrCreateIdentityPublicKey(appContext)
+            val roomId = peer?.roomId?.takeIf { it.isNotBlank() }
+                ?: peer?.publicKeyB64?.let {
+                    GhostCipher.deriveDeterministicRoomId(localPub, GhostCipher.decodeB64(it))
+                }
+                ?: "room-$peerId"
+            val signalingUrl = peer?.signalingUrl?.takeIf {
+                it.startsWith("wss://") && !SignalingClient.isPlaceholderUrl(it)
+            } ?: KeystoreManager.getSignalingUrl(appContext)
             val localPeerId = KeystoreManager.getOrCreateLocalPeerId(appContext)
             val displayName = peer?.displayName ?: peerId
             _peerDisplayName.value = displayName
 
+            val pendingOfferSdp = WebRtcSessionHolder.consumePendingOfferSdp()
             val signalingClient = SignalingClient()
             val session = WebRtcSession(
                 context = appContext,
@@ -111,7 +116,8 @@ class CallViewModel(
                 localPeerId = localPeerId,
                 signalingClient = signalingClient,
                 initialVideoEnabled = initialVideoEnabled,
-                initialRelayOnly = true,
+                dataOnly = false,
+                initialRelayOnly = null, // Auto: relay-only when TURN configured, STUN+P2P otherwise
                 peerPublicKeyB64 = peer?.publicKeyB64
             )
             WebRtcSessionHolder.set(session)
@@ -121,10 +127,20 @@ class CallViewModel(
                 context = context,
                 peerName = displayName,
                 video = initialVideoEnabled,
-                relayOnly = true
+                relayOnly = session.mediaState.value.isRelayOnly
             )
 
             signalingClient.connect(signalingUrl, roomId)
+            if (pendingOfferSdp != null) {
+                session.applyAcceptedOffer(pendingOfferSdp)
+            } else {
+                // Caller triggers Offer once signaling connects (or when peer responds to Join).
+                signalingClient.setOnOpenListener {
+                    session.sendJoinSignal()
+                    session.createAndSendOffer(video = initialVideoEnabled)
+                }
+            }
+
             launch {
                 signalingClient.incoming.collect { message ->
                     if (message.senderId != localPeerId) {
@@ -138,6 +154,11 @@ class CallViewModel(
     fun toggleMute() {
         val session = WebRtcSessionHolder.current() ?: return
         session.setMuted(!session.mediaState.value.isMuted)
+    }
+
+    fun toggleSpeaker() {
+        val session = WebRtcSessionHolder.current() ?: return
+        session.setSpeakerOn(!session.mediaState.value.isSpeakerOn)
     }
 
     fun setCameraEnabled(enabled: Boolean) {

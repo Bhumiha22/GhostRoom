@@ -19,8 +19,9 @@ import java.util.concurrent.TimeUnit
  * Hardened OkHttp WebSocket signaling client:
  * - Strictly enforces `wss://` (fails closed on `ws://` / `http://`)
  * - Restricts TLS cipher suites to modern/restricted TLS 1.2 & 1.3 specs
- * - Optionally wraps all SDP/ICE/Hangup signaling frames in AES-256-GCM ([SignalMessage.Encrypted])
- *   using a domain-separated HKDF-SHA256 signaling key so relays cannot read call metadata.
+ * - Wraps Offer/Answer/ICE/Hangup frames in AES-256-GCM ([SignalMessage.Encrypted])
+ *   so relays cannot read call metadata.
+ * - Fires [onConnected] callback immediately upon WebSocket open so [WebRtcSession] sends `Join`.
  */
 class SignalingClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -49,17 +50,28 @@ class SignalingClient(
     @Volatile
     private var signalingKey: ByteArray? = null
 
+    @Volatile
+    private var onOpenCallback: (() -> Unit)? = null
+
     fun setEncryptionKey(key: ByteArray?) {
         val old = signalingKey
         signalingKey = key?.copyOf()
         GhostCipher.zeroize(old)
     }
 
+    fun setOnOpenListener(listener: (() -> Unit)?) {
+        onOpenCallback = listener
+    }
+
     fun connect(url: String, roomId: String) {
+        val preservedKey = signalingKey?.copyOf()
+        val preservedListener = onOpenCallback
         disconnect()
+        signalingKey = preservedKey
+        onOpenCallback = preservedListener
+
         val trimmedUrl = url.trim()
-        // Fail closed: refuse any unencrypted signaling transport.
-        if (!trimmedUrl.startsWith("wss://")) {
+        if (!trimmedUrl.startsWith("wss://") || isPlaceholderUrl(trimmedUrl)) {
             _connectionState.value = ConnectionState.ERROR
             return
         }
@@ -79,6 +91,7 @@ class SignalingClient(
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     _connectionState.value = ConnectionState.CONNECTED
+                    onOpenCallback?.invoke()
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
@@ -135,6 +148,7 @@ class SignalingClient(
         val old = signalingKey
         signalingKey = null
         GhostCipher.zeroize(old)
+        onOpenCallback = null
         _connectionState.value = ConnectionState.DISCONNECTED
     }
 
@@ -147,5 +161,10 @@ class SignalingClient(
             GhostCipher.zeroize(plaintext)
             SignalJson.decodeFromString(SignalMessage.serializer(), inner)
         }.getOrNull()
+    }
+
+    companion object {
+        fun isPlaceholderUrl(url: String): Boolean =
+            url.isBlank() || url.contains(".local/") || url.endsWith(".local")
     }
 }

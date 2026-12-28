@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.Mic
@@ -346,6 +347,14 @@ fun CallScreen(
                             }
                         }
                     }
+                )
+
+                CallControlButton(
+                    icon = Icons.AutoMirrored.Rounded.VolumeUp,
+                    contentDescription = if (mediaState.isSpeakerOn) "Use earpiece" else "Use speaker",
+                    active = mediaState.isSpeakerOn,
+                    activeColor = GhostEmerald,
+                    onClick = { viewModel.toggleSpeaker() }
                 )
 
                 CallControlButton(

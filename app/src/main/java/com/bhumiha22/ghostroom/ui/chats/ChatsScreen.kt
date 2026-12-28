@@ -225,6 +225,7 @@ private fun SecurityAndRelayDialog(
 ) {
     val context = LocalContext.current
     val hardwareLabel = remember(context) { KeystoreManager.getSecurityHardwareLabel(context) }
+    var displayName by remember { mutableStateOf(KeystoreManager.getLocalDisplayName(context)) }
     var signalingUrl by remember { mutableStateOf(KeystoreManager.getSignalingUrl(context)) }
     val existingTurn = remember(context) { KeystoreManager.getTurnConfig(context) }
     var turnUrl by remember { mutableStateOf(existingTurn.url) }
@@ -310,6 +311,16 @@ private fun SecurityAndRelayDialog(
                         Text("• Network: TLS wss:// enforced • Cleartext blocked", style = MaterialTheme.typography.labelSmall, color = GhostTextPrimary)
                     }
                 }
+
+                OutlinedTextField(
+                    value = displayName,
+                    onValueChange = { if (it.length <= 32) displayName = it },
+                    label = { Text("Your Name") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+                    colors = fieldColors,
+                    modifier = Modifier.fillMaxWidth()
+                )
 
                 Text("Auto-Lock Timeout", style = MaterialTheme.typography.labelLarge)
                 Row(
@@ -409,6 +420,9 @@ private fun SecurityAndRelayDialog(
             Button(
                 onClick = {
                     val outcome = runCatching {
+                        if (displayName.isNotBlank()) {
+                            KeystoreManager.setLocalDisplayName(context, displayName)
+                        }
                         KeystoreManager.setSignalingUrl(context, signalingUrl)
                         KeystoreManager.setTurnConfig(
                             context,

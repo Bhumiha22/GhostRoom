@@ -244,7 +244,7 @@ fun LockScreen(
                     biometricAvailable = biometricAvailable,
                     isBusy = isBusy,
                     errorText = errorText,
-                    onConfigure = { primaryPin, decoyPin, enableBio, autoWipe ->
+                    onConfigure = { displayName, primaryPin, decoyPin, enableBio, autoWipe ->
                         isBusy = true
                         errorText = null
                         scope.launch {
@@ -257,6 +257,7 @@ fun LockScreen(
                                         biometricEnabled = enableBio && biometricAvailable,
                                         autoWipeOnBruteForce = autoWipe
                                     )
+                                    KeystoreManager.setLocalDisplayName(context, displayName)
                                 }
                             }
                             isBusy = false
@@ -306,8 +307,9 @@ private fun VaultSetupView(
     biometricAvailable: Boolean,
     isBusy: Boolean,
     errorText: String?,
-    onConfigure: (primaryPin: String, decoyPin: String, enableBiometric: Boolean, autoWipeOnBruteForce: Boolean) -> Unit
+    onConfigure: (displayName: String, primaryPin: String, decoyPin: String, enableBiometric: Boolean, autoWipeOnBruteForce: Boolean) -> Unit
 ) {
+    var displayName by remember { mutableStateOf("") }
     var primaryPin by remember { mutableStateOf("") }
     var confirmPin by remember { mutableStateOf("") }
     var decoyPin by remember { mutableStateOf("") }
@@ -363,7 +365,20 @@ private fun VaultSetupView(
             style = MaterialTheme.typography.bodyMedium,
             textAlign = TextAlign.Center
         )
-        Spacer(Modifier.height(28.dp))
+        Spacer(Modifier.height(24.dp))
+
+        OutlinedTextField(
+            value = displayName,
+            onValueChange = { if (it.length <= 32) displayName = it },
+            label = { Text("Your Name (shown to contacts)") },
+            placeholder = { Text("e.g. Prince") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+            colors = fieldColors,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(12.dp))
 
         OutlinedTextField(
             value = primaryPin,
@@ -522,6 +537,7 @@ private fun VaultSetupView(
         Button(
             onClick = {
                 localError = when {
+                    displayName.trim().isEmpty() -> "Please enter your name."
                     primaryPin.length < 4 -> "Primary PIN must be at least 4 digits."
                     primaryPin != confirmPin -> "Primary PIN entries do not match."
                     decoyPin.isNotEmpty() && decoyPin.length < 4 -> "Decoy PIN must be at least 4 digits."
@@ -529,7 +545,7 @@ private fun VaultSetupView(
                     else -> null
                 }
                 if (localError == null) {
-                    onConfigure(primaryPin, decoyPin, bioEnabled, autoWipeEnabled)
+                    onConfigure(displayName.trim(), primaryPin, decoyPin, bioEnabled, autoWipeEnabled)
                 }
             },
             enabled = !isBusy,

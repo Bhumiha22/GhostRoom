@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -161,13 +162,22 @@ fun ChatScreen(
                                 }
                             }
                             Text(
-                                text = if (state.isDataChannelOpen) {
-                                    "ECDH + AES-256-GCM live • DTLS"
-                                } else {
-                                    "Local AES-256-GCM + SQLCipher"
+                                text = when {
+                                    state.isDataChannelOpen -> "ECDH + AES-256-GCM live • DTLS"
+                                    !state.serverConfigured -> "Offline • Set wss:// server in Shield Settings"
+                                    else -> "Connecting E2EE… Tap to retry"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (state.isDataChannelOpen) GhostEmerald else GhostTextMuted
+                                color = when {
+                                    state.isDataChannelOpen -> GhostEmerald
+                                    !state.serverConfigured -> GhostAmber
+                                    else -> GhostTextMuted
+                                },
+                                modifier = Modifier.clickable {
+                                    if (!state.isDataChannelOpen) {
+                                        viewModel.ensureChatSessionConnected(forceReconnect = true)
+                                    }
+                                }
                             )
                         }
                     },
@@ -195,6 +205,69 @@ fun ChatScreen(
                         }
                     }
                 )
+
+                // Incoming voice/video call banner
+                AnimatedVisibility(visible = state.incomingCall != null) {
+                    val offer = state.incomingCall
+                    Surface(
+                        color = GhostEmeraldContainer,
+                        border = BorderStroke(1.dp, GhostEmerald.copy(alpha = 0.7f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (offer?.video == true) Icons.Rounded.Videocam else Icons.Rounded.Call,
+                                contentDescription = null,
+                                tint = GhostEmerald,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (offer?.video == true) "Incoming E2EE Video Call" else "Incoming E2EE Audio Call",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = GhostEmerald,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = peerTitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = GhostTextPrimary
+                                )
+                            }
+                            IconButton(onClick = { viewModel.declineIncomingCall() }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CallEnd,
+                                    contentDescription = "Decline call",
+                                    tint = GhostDanger
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = GhostEmerald,
+                                modifier = Modifier.clickable {
+                                    val accepted = viewModel.consumeIncomingCallForAnswer()
+                                    if (accepted != null) {
+                                        onStartCall(accepted.video)
+                                    }
+                                }
+                            ) {
+                                Text(
+                                    text = "Answer",
+                                    color = GhostBg,
+                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                }
 
                 // Top banner warning if the peer's fingerprint changed
                 AnimatedVisibility(visible = state.isKeyChanged) {
@@ -493,18 +566,12 @@ private fun MessageBubble(
                         }
                     }
                     if (message.isOutgoing) {
+                        val isQueued = message.deliveryState == MessageEntity.DELIVERY_LOCAL_ONLY ||
+                            message.deliveryState == MessageEntity.DELIVERY_PENDING
                         Text(
-                            text = if (message.deliveryState == MessageEntity.DELIVERY_LOCAL_ONLY) {
-                                "local"
-                            } else {
-                                "sent"
-                            },
+                            text = if (isQueued) "queued" else "sent",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (message.deliveryState == MessageEntity.DELIVERY_LOCAL_ONLY) {
-                                GhostAmber
-                            } else {
-                                GhostEmerald
-                            }
+                            color = if (isQueued) GhostAmber else GhostEmerald
                         )
                     }
                 }

@@ -137,6 +137,20 @@ object GhostCipher {
         return md.digest()
     }
 
+    /**
+     * Derives a deterministic, opaque room identifier from both peers' sorted identity public keys
+     * so Phone A and Phone B always join the exact same signaling room regardless of scan order.
+     */
+    fun deriveDeterministicRoomId(localPub: ByteArray, remotePub: ByteArray): String {
+        val (first, second) = canonicalOrder(localPub, remotePub)
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update("GhostRoom-RoomID-v2".toByteArray(Charsets.UTF_8))
+        md.update(first)
+        md.update(second)
+        val hash = md.digest()
+        return "gr-" + hash.take(12).joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+    }
+
     fun encryptAesGcm(
         key: ByteArray,
         plaintext: ByteArray,

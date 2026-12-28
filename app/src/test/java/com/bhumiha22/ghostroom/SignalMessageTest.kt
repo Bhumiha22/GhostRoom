@@ -47,6 +47,11 @@ class SignalMessageTest {
         assertTrue(parsed.isSuccess)
         assertEquals(invite, parsed.getOrThrow())
 
+        val sharedMessage = "Add me on GhostRoom:\n${invite.toShareLink()}\nSee you!"
+        val parsedLink = PairingInvite.fromRaw(sharedMessage)
+        assertTrue(parsedLink.isSuccess)
+        assertEquals(invite, parsedLink.getOrThrow())
+
         val payload = DataChannelPayload(
             id = "m-1",
             senderId = "gr-abcd1234",

@@ -10,9 +10,12 @@ import com.bhumiha22.ghostroom.data.crypto.KeystoreManager
 import com.bhumiha22.ghostroom.data.local.GhostDatabase
 import com.bhumiha22.ghostroom.data.local.MessageEntity
 import com.bhumiha22.ghostroom.data.local.PeerEntity
+import com.bhumiha22.ghostroom.data.network.CallConnectionStatus
 import com.bhumiha22.ghostroom.data.network.DataChannelEncryptedFrame
 import com.bhumiha22.ghostroom.data.network.DataChannelPayload
+import com.bhumiha22.ghostroom.data.network.IncomingCallOffer
 import com.bhumiha22.ghostroom.data.network.SignalJson
+import com.bhumiha22.ghostroom.data.network.SignalingClient
 import com.bhumiha22.ghostroom.data.network.WebRtcSession
 import com.bhumiha22.ghostroom.data.network.WebRtcSessionHolder
 import kotlinx.coroutines.Dispatchers
@@ -26,11 +29,13 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 enum class MessageTtlOption(val label: String, val durationMs: Long?) {
@@ -47,6 +52,9 @@ data class ChatUiState(
     val messages: List<MessageEntity> = emptyList(),
     val selectedTtl: MessageTtlOption = MessageTtlOption.MINUTES_5,
     val isDataChannelOpen: Boolean = false,
+    val connectionStatus: CallConnectionStatus = CallConnectionStatus.IDLE,
+    val serverConfigured: Boolean = false,
+    val incomingCall: IncomingCallOffer? = null,
     val isKeyChanged: Boolean = false,
     val nowMs: Long = System.currentTimeMillis(),
     val statusNote: String? = null
@@ -54,10 +62,10 @@ data class ChatUiState(
 
 /**
  * End-to-end encrypted chat ViewModel:
- * - Double-encrypts every message at rest with AES-256-GCM envelope encryption *inside* SQLCipher.
- * - Encrypts outbound DataChannel payloads with ephemeral P-256 ECDH + HKDF-SHA256 + AES-256-GCM
- *   and AAD binding (`roomId|senderId|id|timestampMs|expiresAtMs|counter`).
- * - Rejects tampered/replayed incoming frames cleanly.
+ * - Auto-opens a lightweight `dataOnly` WebRTC session when a real `wss://` signaling URL is set.
+ * - Queues outbound messages while offline (double-encrypted at rest) and automatically flushes
+ *   them via ephemeral P-256 ECDH + AES-256-GCM the instant the DataChannel opens.
+ * - Surfaces incoming voice/video call offers so the user can Answer or Decline cleanly.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChatViewModel(
@@ -74,13 +82,31 @@ class ChatViewModel(
     private val _nowMs = MutableStateFlow(System.currentTimeMillis())
     private val _statusNote = MutableStateFlow<String?>(null)
     private val _activeSession = MutableStateFlow<WebRtcSession?>(WebRtcSessionHolder.current())
+    private val _serverConfigured = MutableStateFlow(false)
     private val outgoingCounter = AtomicLong(0L)
     private val seenMessageIds: MutableSet<String> = Collections.synchronizedSet(HashSet())
+    private val flushingPending = AtomicBoolean(false)
 
     private val isDataChannelOpenFlow = _activeSession.flatMapLatest { session ->
         session?.mediaState?.map { it.isDataChannelOpen && session.peerId == peerId }
-            ?: MutableStateFlow(false)
+            ?: flowOf(false)
     }.distinctUntilChanged()
+
+    private val connectionStatusFlow = _activeSession.flatMapLatest { session ->
+        if (session != null && session.peerId == peerId) {
+            session.mediaState.map { it.status }
+        } else {
+            flowOf(CallConnectionStatus.IDLE)
+        }
+    }.distinctUntilChanged()
+
+    private val incomingCallFlow = _activeSession.flatMapLatest { session ->
+        if (session != null && session.peerId == peerId) {
+            session.incomingCall
+        } else {
+            flowOf(null)
+        }
+    }
 
     private val messagesFlow = messageDao.observeMessagesForPeer(peerId, 0L)
 
@@ -89,8 +115,22 @@ class ChatViewModel(
         messagesFlow,
         _selectedTtl,
         isDataChannelOpenFlow,
+        connectionStatusFlow,
+        incomingCallFlow,
+        _serverConfigured,
         _nowMs
-    ) { peer, allMessages, ttl, channelOpen, now ->
+    ) { values: Array<Any?> ->
+        @Suppress("UNCHECKED_CAST")
+        val peer = values[0] as PeerEntity?
+        @Suppress("UNCHECKED_CAST")
+        val allMessages = values[1] as List<MessageEntity>
+        val ttl = values[2] as MessageTtlOption
+        val channelOpen = values[3] as Boolean
+        val connStatus = values[4] as CallConnectionStatus
+        val incoming = values[5] as IncomingCallOffer?
+        val serverOk = values[6] as Boolean
+        val now = values[7] as Long
+
         val visible = allMessages
             .filter { it.expiresAtMs == null || it.expiresAtMs > now }
             .map { entity ->
@@ -114,6 +154,9 @@ class ChatViewModel(
             messages = visible,
             selectedTtl = ttl,
             isDataChannelOpen = channelOpen,
+            connectionStatus = connStatus,
+            serverConfigured = serverOk,
+            incomingCall = incoming,
             isKeyChanged = peer?.parsedKeyStatus() == KeyVerificationStatus.CHANGED,
             nowMs = now,
             statusNote = _statusNote.value
@@ -127,6 +170,8 @@ class ChatViewModel(
     val statusNote: StateFlow<String?> = _statusNote.asStateFlow()
 
     init {
+        ensureChatSessionConnected(forceReconnect = false)
+
         viewModelScope.launch(Dispatchers.IO) {
             while (true) {
                 val now = System.currentTimeMillis()
@@ -140,6 +185,7 @@ class ChatViewModel(
             }
         }
 
+        // Listen for incoming E2EE DataChannel messages.
         viewModelScope.launch(Dispatchers.IO) {
             _activeSession.flatMapLatest { session ->
                 if (session != null && session.peerId == peerId) {
@@ -151,6 +197,83 @@ class ChatViewModel(
                 handleIncomingDataChannelPayload(rawPayload)
             }
         }
+
+        // Automatically flush queued offline messages whenever the DataChannel opens.
+        viewModelScope.launch(Dispatchers.IO) {
+            isDataChannelOpenFlow.collect { open ->
+                if (open) {
+                    flushPendingMessages()
+                }
+            }
+        }
+    }
+
+    fun ensureChatSessionConnected(forceReconnect: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val peer = peerDao.getById(peerId) ?: return@launch
+            val globalUrl = KeystoreManager.getSignalingUrl(appContext)
+            val effectiveUrl = when {
+                peer.signalingUrl.startsWith("wss://") && !SignalingClient.isPlaceholderUrl(peer.signalingUrl) -> peer.signalingUrl
+                else -> globalUrl
+            }
+            val serverReady = effectiveUrl.startsWith("wss://") && !SignalingClient.isPlaceholderUrl(effectiveUrl)
+            _serverConfigured.value = serverReady
+            if (!serverReady) {
+                _statusNote.value = "Set your live wss:// signaling server in Shield Settings (Chats screen) to connect."
+                return@launch
+            }
+
+            val existing = WebRtcSessionHolder.current()
+            if (!forceReconnect && existing != null && existing.peerId == peerId &&
+                existing.mediaState.value.status != CallConnectionStatus.ENDED &&
+                existing.mediaState.value.status != CallConnectionStatus.FAILED
+            ) {
+                _activeSession.value = existing
+                return@launch
+            }
+
+            val localPub = KeystoreManager.getOrCreateIdentityPublicKey(appContext)
+            val remotePub = GhostCipher.decodeB64(peer.publicKeyB64)
+            val sharedRoomId = peer.roomId.ifBlank {
+                GhostCipher.deriveDeterministicRoomId(localPub, remotePub)
+            }
+
+            val signalingClient = SignalingClient()
+            val session = WebRtcSession(
+                context = appContext,
+                peerId = peerId,
+                roomId = sharedRoomId,
+                localPeerId = localPeerId,
+                signalingClient = signalingClient,
+                initialVideoEnabled = false,
+                dataOnly = true,
+                peerPublicKeyB64 = peer.publicKeyB64
+            )
+            WebRtcSessionHolder.set(session)
+            _activeSession.value = session
+            _statusNote.value = null
+
+            signalingClient.connect(effectiveUrl, sharedRoomId)
+            launch {
+                signalingClient.incoming.collect { message ->
+                    if (message.senderId != localPeerId) {
+                        session.handleRemoteSignal(message)
+                    }
+                }
+            }
+        }
+    }
+
+    fun consumeIncomingCallForAnswer(): IncomingCallOffer? {
+        val offer = _activeSession.value?.incomingCall?.value ?: return null
+        _activeSession.value?.clearIncomingCall()
+        WebRtcSessionHolder.stashPendingOfferSdp(offer.sdp)
+        return offer
+    }
+
+    fun declineIncomingCall() {
+        val session = _activeSession.value ?: return
+        session.clearIncomingCall()
     }
 
     fun selectTtl(option: MessageTtlOption) {
@@ -172,44 +295,23 @@ class ChatViewModel(
 
         viewModelScope.launch(Dispatchers.IO) {
             val peer = peerDao.getById(peerId)
-            val roomId = peer?.roomId ?: "room-$peerId"
+            val localPub = KeystoreManager.getOrCreateIdentityPublicKey(appContext)
+            val roomId = peer?.roomId?.takeIf { it.isNotBlank() }
+                ?: peer?.publicKeyB64?.let {
+                    GhostCipher.deriveDeterministicRoomId(localPub, GhostCipher.decodeB64(it))
+                }
+                ?: "room-$peerId"
             val peerPubB64 = peer?.publicKeyB64
 
-            val wirePayload = DataChannelPayload(
-                id = messageId,
-                senderId = localPeerId,
+            val encodedForWire = buildEncryptedWireFrame(
+                messageId = messageId,
+                roomId = roomId,
+                peerPubB64 = peerPubB64,
                 text = trimmed,
                 timestampMs = now,
-                expiresAtMs = expiresAtMs
+                expiresAtMs = expiresAtMs,
+                counter = counter
             )
-            val innerJson = SignalJson.encodeToString(DataChannelPayload.serializer(), wirePayload)
-
-            // Encrypt outbound DataChannel frame with ephemeral P-256 ECDH + AES-256-GCM.
-            val encodedForWire = if (!peerPubB64.isNullOrBlank()) {
-                runCatching {
-                    val aad = "$roomId|$localPeerId|$messageId|$now|${expiresAtMs ?: -1L}|$counter"
-                        .toByteArray(Charsets.UTF_8)
-                    val env = GhostCipher.encryptWithEphemeralEcdh(
-                        recipientPublicKeyB64 = peerPubB64,
-                        roomId = roomId,
-                        plaintext = innerJson.toByteArray(Charsets.UTF_8),
-                        aad = aad,
-                        counter = counter
-                    )
-                    val frame = DataChannelEncryptedFrame(
-                        id = messageId,
-                        roomId = roomId,
-                        senderId = localPeerId,
-                        timestampMs = now,
-                        expiresAtMs = expiresAtMs,
-                        counter = counter,
-                        envelope = env
-                    )
-                    SignalJson.encodeToString(DataChannelEncryptedFrame.serializer(), frame)
-                }.getOrNull()
-            } else {
-                null
-            }
 
             val session = WebRtcSessionHolder.current()
             val sentOverChannel = session != null &&
@@ -220,10 +322,9 @@ class ChatViewModel(
             val deliveryState = if (sentOverChannel) {
                 MessageEntity.DELIVERY_SENT
             } else {
-                MessageEntity.DELIVERY_LOCAL_ONLY
+                MessageEntity.DELIVERY_PENDING
             }
 
-            // Double-layer encryption at rest: AES-256-GCM envelope inside SQLCipher!
             val sealedContent = KeystoreManager.encryptLocalString(
                 context = appContext,
                 plaintext = trimmed,
@@ -253,11 +354,88 @@ class ChatViewModel(
                 timestampMs = now
             )
             _statusNote.value = if (!sentOverChannel) {
-                "Stored E2EE locally (DataChannel offline until connected)."
+                "Queued E2EE locally — sends automatically when peer connects."
             } else {
                 null
             }
         }
+    }
+
+    private suspend fun flushPendingMessages() {
+        if (!flushingPending.compareAndSet(false, true)) return
+        try {
+            val session = WebRtcSessionHolder.current() ?: return
+            if (session.peerId != peerId) return
+            val peer = peerDao.getById(peerId) ?: return
+            val now = System.currentTimeMillis()
+            val currentList = uiState.value.messages
+            val pending = currentList.filter {
+                it.isOutgoing &&
+                    (it.deliveryState == MessageEntity.DELIVERY_PENDING ||
+                        it.deliveryState == MessageEntity.DELIVERY_LOCAL_ONLY) &&
+                    (it.expiresAtMs == null || it.expiresAtMs > now)
+            }
+            pending.forEach { msg ->
+                val encoded = buildEncryptedWireFrame(
+                    messageId = msg.id,
+                    roomId = peer.roomId,
+                    peerPubB64 = peer.publicKeyB64,
+                    text = msg.content,
+                    timestampMs = msg.timestampMs,
+                    expiresAtMs = msg.expiresAtMs,
+                    counter = outgoingCounter.incrementAndGet()
+                ) ?: return@forEach
+                if (session.sendDataChannelMessage(encoded)) {
+                    messageDao.updateDeliveryState(msg.id, MessageEntity.DELIVERY_SENT)
+                }
+            }
+            if (pending.isNotEmpty()) {
+                _statusNote.value = null
+            }
+        } finally {
+            flushingPending.set(false)
+        }
+    }
+
+    private fun buildEncryptedWireFrame(
+        messageId: String,
+        roomId: String,
+        peerPubB64: String?,
+        text: String,
+        timestampMs: Long,
+        expiresAtMs: Long?,
+        counter: Long
+    ): String? {
+        if (peerPubB64.isNullOrBlank()) return null
+        return runCatching {
+            val wirePayload = DataChannelPayload(
+                id = messageId,
+                senderId = localPeerId,
+                text = text,
+                timestampMs = timestampMs,
+                expiresAtMs = expiresAtMs
+            )
+            val innerJson = SignalJson.encodeToString(DataChannelPayload.serializer(), wirePayload)
+            val aad = "$roomId|$localPeerId|$messageId|$timestampMs|${expiresAtMs ?: -1L}|$counter"
+                .toByteArray(Charsets.UTF_8)
+            val env = GhostCipher.encryptWithEphemeralEcdh(
+                recipientPublicKeyB64 = peerPubB64,
+                roomId = roomId,
+                plaintext = innerJson.toByteArray(Charsets.UTF_8),
+                aad = aad,
+                counter = counter
+            )
+            val frame = DataChannelEncryptedFrame(
+                id = messageId,
+                roomId = roomId,
+                senderId = localPeerId,
+                timestampMs = timestampMs,
+                expiresAtMs = expiresAtMs,
+                counter = counter,
+                envelope = env
+            )
+            SignalJson.encodeToString(DataChannelEncryptedFrame.serializer(), frame)
+        }.getOrNull()
     }
 
     fun clearConversation() {
@@ -270,9 +448,8 @@ class ChatViewModel(
         val now = System.currentTimeMillis()
         val encryptedFrame = runCatching {
             SignalJson.decodeFromString(DataChannelEncryptedFrame.serializer(), raw)
-        }.getOrNull() ?: return // Reject unencrypted plaintext frames on the DataChannel (fail-closed).
+        }.getOrNull() ?: return
 
-        // Replay protection.
         if (!seenMessageIds.add(encryptedFrame.id)) return
         if (encryptedFrame.expiresAtMs != null && encryptedFrame.expiresAtMs <= now) return
 
@@ -289,7 +466,7 @@ class ChatViewModel(
             val inner = String(plaintextBytes, Charsets.UTF_8)
             GhostCipher.zeroize(plaintextBytes)
             SignalJson.decodeFromString(DataChannelPayload.serializer(), inner)
-        }.getOrNull() ?: return // Reject tampered or wrongly-keyed frames silently.
+        }.getOrNull() ?: return
 
         val sealedContent = KeystoreManager.encryptLocalString(
             context = appContext,

@@ -36,6 +36,10 @@ class GhostCipherTest {
             GhostCipher.deriveOrderedPairSalt(alice, bob, "rm-sync"),
             GhostCipher.deriveOrderedPairSalt(bob, alice, "rm-sync")
         )
+        assertEquals(
+            GhostCipher.deriveDeterministicRoomId(alice, bob),
+            GhostCipher.deriveDeterministicRoomId(bob, alice)
+        )
     }
 
     @Test(expected = AEADBadTagException::class)

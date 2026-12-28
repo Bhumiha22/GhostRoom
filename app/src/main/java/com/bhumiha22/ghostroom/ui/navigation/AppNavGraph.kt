@@ -7,7 +7,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.navigation.NavHostController
@@ -51,15 +55,28 @@ object GhostRoutes {
 @Composable
 fun AppNavGraph(
     navController: NavHostController = rememberNavController(),
-    autoLockTrigger: Int = 0
+    autoLockTrigger: Int = 0,
+    pendingInviteRaw: String? = null,
+    onConsumePendingInvite: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var isUnlocked by remember { mutableStateOf(false) }
 
     LaunchedEffect(autoLockTrigger) {
         if (autoLockTrigger > 0) {
+            isUnlocked = false
             navController.navigate(GhostRoutes.LOCK) {
                 popUpTo(0) { inclusive = true }
+                launchSingleTop = true
+            }
+        }
+    }
+
+    // Open deep-linked invite straight into Pair screen once unlocked.
+    LaunchedEffect(isUnlocked, pendingInviteRaw) {
+        if (isUnlocked && !pendingInviteRaw.isNullOrBlank()) {
+            navController.navigate(GhostRoutes.PAIR) {
                 launchSingleTop = true
             }
         }
@@ -77,18 +94,26 @@ fun AppNavGraph(
         composable(route = GhostRoutes.LOCK) {
             LockScreen(
                 onUnlocked = {
-                    // Initialize the SQLCipher database strictly after real authentication succeeds.
                     scope.launch {
                         withContext(Dispatchers.IO) {
                             GhostDatabase.getInstance(context)
                         }
-                        navController.navigate(GhostRoutes.CHATS) {
-                            popUpTo(GhostRoutes.LOCK) { inclusive = true }
-                            launchSingleTop = true
+                        isUnlocked = true
+                        if (!pendingInviteRaw.isNullOrBlank()) {
+                            navController.navigate(GhostRoutes.PAIR) {
+                                popUpTo(GhostRoutes.LOCK) { inclusive = true }
+                                launchSingleTop = true
+                            }
+                        } else {
+                            navController.navigate(GhostRoutes.CHATS) {
+                                popUpTo(GhostRoutes.LOCK) { inclusive = true }
+                                launchSingleTop = true
+                            }
                         }
                     }
                 },
                 onDecoyWipe = {
+                    isUnlocked = false
                     withContext(Dispatchers.IO) {
                         KeyWipe.wipeAll(context)
                     }
@@ -108,6 +133,7 @@ fun AppNavGraph(
                     navController.navigate(GhostRoutes.PAIR)
                 },
                 onLock = {
+                    isUnlocked = false
                     navController.navigate(GhostRoutes.LOCK) {
                         popUpTo(GhostRoutes.CHATS) { inclusive = true }
                         launchSingleTop = true
@@ -118,8 +144,11 @@ fun AppNavGraph(
 
         composable(route = GhostRoutes.PAIR) {
             QrPairingScreen(
+                initialInviteRaw = pendingInviteRaw,
+                onConsumeInitialInvite = onConsumePendingInvite,
                 onBack = { navController.popBackStack() },
                 onPeerReady = { peerId ->
+                    onConsumePendingInvite()
                     navController.navigate(GhostRoutes.chat(peerId)) {
                         popUpTo(GhostRoutes.PAIR) { inclusive = true }
                         launchSingleTop = true

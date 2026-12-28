@@ -4,6 +4,7 @@ import com.bhumiha22.ghostroom.data.crypto.EncryptedEnvelope
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.util.Base64
 
 @Serializable
 sealed interface SignalMessage {
@@ -17,7 +18,8 @@ sealed interface SignalMessage {
         override val roomId: String,
         override val senderId: String,
         val publicKeyB64: String,
-        val displayName: String = ""
+        val displayName: String = "",
+        val dataOnly: Boolean = false
     ) : SignalMessage
 
     @Serializable
@@ -26,7 +28,8 @@ sealed interface SignalMessage {
         override val roomId: String,
         override val senderId: String,
         val sdp: String,
-        val video: Boolean = false
+        val video: Boolean = false,
+        val dataOnly: Boolean = false
     ) : SignalMessage
 
     @Serializable
@@ -69,7 +72,7 @@ sealed interface SignalMessage {
 }
 
 /**
- * Payload encoded into the pairing QR code or pasted manually to establish a peer room.
+ * Payload encoded into the pairing QR code or shareable `ghostroom://pair?data=...` link.
  */
 @Serializable
 data class PairingInvite(
@@ -77,24 +80,40 @@ data class PairingInvite(
     val peerId: String,
     val displayName: String,
     val publicKeyB64: String,
-    val roomId: String,
-    val signalingUrl: String
+    val roomId: String = "",
+    val signalingUrl: String = ""
 ) {
     fun toJsonString(): String = SignalJson.encodeToString(serializer(), this)
 
+    fun toShareLink(): String {
+        val encoded = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(toJsonString().toByteArray(Charsets.UTF_8))
+        return "ghostroom://pair?data=$encoded"
+    }
+
     companion object {
+        const val LINK_PREFIX = "ghostroom://pair?data="
+
         fun fromRaw(raw: String): Result<PairingInvite> = runCatching {
             val trimmed = raw.trim()
-            val jsonText = if (trimmed.startsWith("ghostroom://pair?data=")) {
-                val encoded = trimmed.removePrefix("ghostroom://pair?data=")
-                String(java.util.Base64.getUrlDecoder().decode(encoded), Charsets.UTF_8)
-            } else {
-                trimmed
+            val extracted = when {
+                trimmed.contains(LINK_PREFIX) -> {
+                    val idx = trimmed.indexOf(LINK_PREFIX)
+                    val token = trimmed.substring(idx + LINK_PREFIX.length)
+                        .takeWhile { !it.isWhitespace() && it != '&' && it != '#' }
+                    // Accept both padded and unpadded URL-safe Base64.
+                    val padded = when (token.length % 4) {
+                        2 -> "$token=="
+                        3 -> "$token="
+                        else -> token
+                    }
+                    String(Base64.getUrlDecoder().decode(padded), Charsets.UTF_8)
+                }
+                else -> trimmed
             }
-            val parsed = SignalJson.decodeFromString(serializer(), jsonText)
+            val parsed = SignalJson.decodeFromString(serializer(), extracted)
             require(parsed.peerId.isNotBlank()) { "Missing peerId in invite payload." }
             require(parsed.publicKeyB64.isNotBlank()) { "Missing publicKeyB64 in invite payload." }
-            require(parsed.roomId.isNotBlank()) { "Missing roomId in invite payload." }
             parsed
         }
     }
@@ -114,8 +133,6 @@ data class DataChannelPayload(
 
 /**
  * Application-layer end-to-end encrypted frame transmitted over the WebRTC DTLS-SCTP DataChannel.
- * Uses per-message ephemeral P-256 ECDH + HKDF-SHA256 + AES-256-GCM with AAD binding all
- * header fields against replay, spoofing, or expiry tampering.
  */
 @Serializable
 data class DataChannelEncryptedFrame(
