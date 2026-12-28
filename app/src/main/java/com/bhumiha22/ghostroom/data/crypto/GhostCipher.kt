@@ -1,13 +1,19 @@
 package com.bhumiha22.ghostroom.data.crypto
 
 import kotlinx.serialization.Serializable
+import java.math.BigInteger
+import java.security.AlgorithmParameters
 import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.SecureRandom
+import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
+import java.security.spec.ECParameterSpec
+import java.security.spec.ECPoint
+import java.security.spec.ECPublicKeySpec
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
@@ -64,6 +70,79 @@ object GhostCipher {
         agreement.init(privateKey)
         agreement.doPhase(peerPublic, true)
         return agreement.generateSecret()
+    }
+
+    /**
+     * Derives the canonical peer identifier (`gr-<12 hex>`) matching `KeystoreManager`.
+     */
+    fun derivePeerIdFromPublicKey(x509PublicKeyBytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(x509PublicKeyBytes)
+        return "gr-" + digest.take(6).joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+    }
+
+    /**
+     * Compresses an X.509-encoded secp256r1 public key (91 bytes) into a 33-byte SEC1 point.
+     */
+    fun compressEcPublicKey(x509Bytes: ByteArray): ByteArray {
+        val pub = decodeEcPublicKey(x509Bytes) as ECPublicKey
+        val point = pub.w
+        val xBytes = point.affineX.toFixedUnsignedBytes(32)
+        val prefix = if (point.affineY.testBit(0)) 0x03.toByte() else 0x02.toByte()
+        return ByteArray(33).also { out ->
+            out[0] = prefix
+            System.arraycopy(xBytes, 0, out, 1, 32)
+        }
+    }
+
+    /**
+     * Decompresses a 33-byte SEC1 secp256r1 point back into standard X.509 SPKI DER bytes.
+     * Validates curve membership (`y^2 ≡ x^3 - 3x + b mod p`) to reject malformed points.
+     */
+    fun decompressEcPublicKey(compressed: ByteArray): ByteArray {
+        require(compressed.size == 33) { "Compressed P-256 key must be 33 bytes." }
+        val prefix = compressed[0].toInt() and 0xFF
+        require(prefix == 0x02 || prefix == 0x03) { "Invalid SEC1 compression prefix." }
+
+        val p = BigInteger("FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF", 16)
+        val a = p.subtract(BigInteger.valueOf(3))
+        val b = BigInteger("5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B", 16)
+
+        val x = BigInteger(1, compressed.copyOfRange(1, 33))
+        require(x.signum() >= 0 && x < p) { "Point X coordinate out of field range." }
+
+        // y^2 = x^3 + a*x + b (mod p)
+        val rhs = x.modPow(BigInteger.valueOf(3), p)
+            .add(a.multiply(x))
+            .add(b)
+            .mod(p)
+        // secp256r1 has p ≡ 3 (mod 4), so sqrt(rhs) = rhs^((p+1)/4) mod p.
+        val exp = p.add(BigInteger.ONE).shiftRight(2)
+        var y = rhs.modPow(exp, p)
+        require(y.modPow(BigInteger.valueOf(2), p) == rhs) { "Point is not on secp256r1 curve." }
+
+        val wantOdd = prefix == 0x03
+        if (y.testBit(0) != wantOdd) {
+            y = p.subtract(y)
+        }
+
+        val params = AlgorithmParameters.getInstance("EC").apply {
+            init(ECGenParameterSpec(EC_CURVE))
+        }
+        val ecSpec = params.getParameterSpec(ECParameterSpec::class.java)
+        val pubSpec = ECPublicKeySpec(ECPoint(x, y), ecSpec)
+        return KeyFactory.getInstance("EC").generatePublic(pubSpec).encoded
+    }
+
+    private fun BigInteger.toFixedUnsignedBytes(length: Int): ByteArray {
+        val raw = toByteArray()
+        return when {
+            raw.size == length -> raw
+            raw.size == length + 1 && raw[0] == 0.toByte() -> raw.copyOfRange(1, raw.size)
+            raw.size < length -> ByteArray(length).also { out ->
+                System.arraycopy(raw, 0, out, length - raw.size, raw.size)
+            }
+            else -> error("Coordinate exceeds $length bytes.")
+        }
     }
 
     /**

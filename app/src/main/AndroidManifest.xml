@@ -32,6 +32,9 @@
     <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
+    <!-- In-app GitHub Release updater -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <application
         android:name=".GhostRoomApp"
         android:allowBackup="false"
@@ -64,8 +67,21 @@
                 <data
                     android:host="pair"
                     android:scheme="ghostroom" />
+                <data
+                    android:host="p"
+                    android:scheme="ghostroom" />
             </intent-filter>
         </activity>
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <service
             android:name=".service.CallForegroundService"

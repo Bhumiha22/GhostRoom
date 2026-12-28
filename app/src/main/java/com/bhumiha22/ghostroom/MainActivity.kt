@@ -91,7 +91,7 @@ class MainActivity : FragmentActivity() {
 
     private fun captureInviteDeepLink(intent: Intent?) {
         val raw = intent?.dataString ?: return
-        if (raw.startsWith(PairingInvite.LINK_PREFIX)) {
+        if (PairingInvite.isInviteLink(raw)) {
             pendingInviteLink.value = raw
         }
     }

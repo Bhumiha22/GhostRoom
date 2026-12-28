@@ -665,7 +665,7 @@ fun QrPairingScreen(
                     OutlinedTextField(
                         value = manualInput,
                         onValueChange = { manualInput = it },
-                        label = { Text("Paste ghostroom://pair?data=... link") },
+                        label = { Text("Paste ghostroom://p/... link") },
                         minLines = 3,
                         maxLines = 5,
                         colors = OutlinedTextFieldDefaults.colors(

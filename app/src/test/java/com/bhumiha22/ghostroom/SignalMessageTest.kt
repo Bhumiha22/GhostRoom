@@ -1,10 +1,14 @@
 package com.bhumiha22.ghostroom
 
+import com.bhumiha22.ghostroom.data.crypto.GhostCipher
+import com.bhumiha22.ghostroom.data.network.AppUpdater
 import com.bhumiha22.ghostroom.data.network.DataChannelPayload
 import com.bhumiha22.ghostroom.data.network.PairingInvite
 import com.bhumiha22.ghostroom.data.network.SignalJson
 import com.bhumiha22.ghostroom.data.network.SignalMessage
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -35,23 +39,49 @@ class SignalMessageTest {
     }
 
     @Test
-    fun pairingInvite_andDataChannelPayload_roundTrip() {
-        val invite = PairingInvite(
-            peerId = "gr-abcd1234",
-            displayName = "Alice",
-            publicKeyB64 = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
-            roomId = "rm-9999",
-            signalingUrl = "wss://signal.example.com/ws"
-        )
-        val parsed = PairingInvite.fromRaw(invite.toJsonString())
-        assertTrue(parsed.isSuccess)
-        assertEquals(invite, parsed.getOrThrow())
+    fun compactV3InviteLink_compressesP256AndRoundTripsAcross20Keys() {
+        repeat(20) { i ->
+            val keyPair = GhostCipher.generateEcKeyPair()
+            val x509 = keyPair.public.encoded
+            val compressed = GhostCipher.compressEcPublicKey(x509)
+            assertEquals(33, compressed.size)
+            assertArrayEquals(x509, GhostCipher.decompressEcPublicKey(compressed))
 
-        val sharedMessage = "Add me on GhostRoom:\n${invite.toShareLink()}\nSee you!"
-        val parsedLink = PairingInvite.fromRaw(sharedMessage)
-        assertTrue(parsedLink.isSuccess)
-        assertEquals(invite, parsedLink.getOrThrow())
+            val peerId = GhostCipher.derivePeerIdFromPublicKey(x509)
+            val invite = PairingInvite(
+                version = 3,
+                peerId = peerId,
+                displayName = "User$i",
+                publicKeyB64 = GhostCipher.encodeB64(x509),
+                signalingUrl = if (i % 2 == 0) "" else "wss://ghostroom-relay.onrender.com/ws"
+            )
+            val link = invite.toShareLink()
+            assertTrue(link.startsWith("ghostroom://p/"))
+            if (i % 2 == 0) {
+                assertTrue("Expected compact link < 90 chars, got ${link.length}: $link", link.length < 90)
+            } else {
+                assertTrue("Expected relay link < 140 chars, got ${link.length}: $link", link.length < 140)
+            }
 
+            val parsed = PairingInvite.fromRaw("Add me:\n$link\nnow!")
+            assertTrue(parsed.isSuccess)
+            assertEquals(peerId, parsed.getOrThrow().peerId)
+            assertEquals(invite.displayName, parsed.getOrThrow().displayName)
+            assertEquals(invite.publicKeyB64, parsed.getOrThrow().publicKeyB64)
+            assertEquals(invite.signalingUrl, parsed.getOrThrow().signalingUrl)
+        }
+    }
+
+    @Test
+    fun appUpdater_comparesSemanticVersionsCorrectly() {
+        assertTrue(AppUpdater.isNewerVersion("v1.3.1", "1.3.0"))
+        assertTrue(AppUpdater.isNewerVersion("v2.0.0", "1.9.9"))
+        assertFalse(AppUpdater.isNewerVersion("v1.3.0", "1.3.0"))
+        assertFalse(AppUpdater.isNewerVersion("v1.2.9", "1.3.0"))
+    }
+
+    @Test
+    fun dataChannelPayload_roundTrips() {
         val payload = DataChannelPayload(
             id = "m-1",
             senderId = "gr-abcd1234",
