@@ -4,12 +4,21 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import com.bhumiha22.ghostroom.data.crypto.GhostCipher
 import com.bhumiha22.ghostroom.data.crypto.KeystoreManager
+import net.zetetic.database.sqlcipher.SQLiteConnection
+import net.zetetic.database.sqlcipher.SQLiteDatabaseHook
 import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 
 /**
- * SQLCipher-encrypted Room database.
- * Must only be initialized via [getInstance] after explicit user unlock (never in Application.onCreate).
+ * SQLCipher 4.x encrypted Room database hardened with:
+ * - `PRAGMA cipher_memory_security = ON` (locks & zeroes allocated SQLCipher heap memory)
+ * - `PRAGMA secure_delete = ON` (immediately zeroes deleted / expired TTL rows)
+ * - `PRAGMA temp_store = MEMORY` (keeps temporary tables off flash storage)
+ * - `PRAGMA auto_vacuum = FULL` (reclaims freed pages promptly)
+ * - `clearPassphrase = true` inside [SupportOpenHelperFactory]
+ *
+ * Strictly deferred until after successful unlock via [getInstance].
  */
 @Database(
     entities = [PeerEntity::class, MessageEntity::class],
@@ -40,6 +49,16 @@ abstract class GhostDatabase : RoomDatabase() {
             }
         }
 
+        fun checkpointAndClose() {
+            synchronized(this) {
+                runCatching {
+                    instance?.openHelper?.writableDatabase?.execSQL("PRAGMA wal_checkpoint(TRUNCATE);")
+                }
+                runCatching { instance?.close() }
+                instance = null
+            }
+        }
+
         fun closeAndReset() {
             synchronized(this) {
                 runCatching { instance?.close() }
@@ -52,9 +71,29 @@ abstract class GhostDatabase : RoomDatabase() {
                 System.loadLibrary("sqlcipher")
                 sqlCipherLoaded = true
             }
+            val hook = object : SQLiteDatabaseHook {
+                override fun preKey(connection: SQLiteConnection) {
+                    runCatching {
+                        connection.execute("PRAGMA cipher_memory_security = ON;", null, null)
+                    }
+                }
+
+                override fun postKey(connection: SQLiteConnection) {
+                    runCatching {
+                        connection.execute("PRAGMA secure_delete = ON;", null, null)
+                        connection.execute("PRAGMA temp_store = MEMORY;", null, null)
+                        connection.execute("PRAGMA auto_vacuum = FULL;", null, null)
+                    }
+                }
+            }
+
             val passphrase = KeystoreManager.getOrCreateDatabasePassphrase(appContext)
-            val factory = SupportOpenHelperFactory(passphrase.copyOf())
-            passphrase.fill(0)
+            val factory = SupportOpenHelperFactory(
+                passphrase.copyOf(),
+                hook,
+                true
+            )
+            GhostCipher.zeroize(passphrase)
 
             return Room.databaseBuilder(
                 appContext,

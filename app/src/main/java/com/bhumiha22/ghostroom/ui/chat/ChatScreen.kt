@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
@@ -161,9 +162,9 @@ fun ChatScreen(
                             }
                             Text(
                                 text = if (state.isDataChannelOpen) {
-                                    "DataChannel live • DTLS-E2EE"
+                                    "ECDH + AES-256-GCM live • DTLS"
                                 } else {
-                                    "DataChannel offline • Local encrypted"
+                                    "Local AES-256-GCM + SQLCipher"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (state.isDataChannelOpen) GhostEmerald else GhostTextMuted
@@ -358,6 +359,7 @@ fun ChatScreen(
                                     color = GhostTextMuted
                                 )
                             },
+                            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
                             maxLines = 4,
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = GhostEmerald,

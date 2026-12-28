@@ -111,7 +111,8 @@ class CallViewModel(
                 localPeerId = localPeerId,
                 signalingClient = signalingClient,
                 initialVideoEnabled = initialVideoEnabled,
-                initialRelayOnly = true
+                initialRelayOnly = true,
+                peerPublicKeyB64 = peer?.publicKeyB64
             )
             WebRtcSessionHolder.set(session)
             _session.value = session

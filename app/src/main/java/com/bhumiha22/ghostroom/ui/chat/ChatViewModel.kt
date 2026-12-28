@@ -4,11 +4,13 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.bhumiha22.ghostroom.data.crypto.GhostCipher
 import com.bhumiha22.ghostroom.data.crypto.KeyVerificationStatus
 import com.bhumiha22.ghostroom.data.crypto.KeystoreManager
 import com.bhumiha22.ghostroom.data.local.GhostDatabase
 import com.bhumiha22.ghostroom.data.local.MessageEntity
 import com.bhumiha22.ghostroom.data.local.PeerEntity
+import com.bhumiha22.ghostroom.data.network.DataChannelEncryptedFrame
 import com.bhumiha22.ghostroom.data.network.DataChannelPayload
 import com.bhumiha22.ghostroom.data.network.SignalJson
 import com.bhumiha22.ghostroom.data.network.WebRtcSession
@@ -27,7 +29,9 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 enum class MessageTtlOption(val label: String, val durationMs: Long?) {
     OFF("Off", null),
@@ -48,6 +52,13 @@ data class ChatUiState(
     val statusNote: String? = null
 )
 
+/**
+ * End-to-end encrypted chat ViewModel:
+ * - Double-encrypts every message at rest with AES-256-GCM envelope encryption *inside* SQLCipher.
+ * - Encrypts outbound DataChannel payloads with ephemeral P-256 ECDH + HKDF-SHA256 + AES-256-GCM
+ *   and AAD binding (`roomId|senderId|id|timestampMs|expiresAtMs|counter`).
+ * - Rejects tampered/replayed incoming frames cleanly.
+ */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChatViewModel(
     private val appContext: Context,
@@ -63,6 +74,8 @@ class ChatViewModel(
     private val _nowMs = MutableStateFlow(System.currentTimeMillis())
     private val _statusNote = MutableStateFlow<String?>(null)
     private val _activeSession = MutableStateFlow<WebRtcSession?>(WebRtcSessionHolder.current())
+    private val outgoingCounter = AtomicLong(0L)
+    private val seenMessageIds: MutableSet<String> = Collections.synchronizedSet(HashSet())
 
     private val isDataChannelOpenFlow = _activeSession.flatMapLatest { session ->
         session?.mediaState?.map { it.isDataChannelOpen && session.peerId == peerId }
@@ -78,10 +91,26 @@ class ChatViewModel(
         isDataChannelOpenFlow,
         _nowMs
     ) { peer, allMessages, ttl, channelOpen, now ->
-        val visible = allMessages.filter { it.expiresAtMs == null || it.expiresAtMs > now }
+        val visible = allMessages
+            .filter { it.expiresAtMs == null || it.expiresAtMs > now }
+            .map { entity ->
+                entity.copy(
+                    content = KeystoreManager.decryptLocalString(
+                        context = appContext,
+                        stored = entity.content,
+                        aad = messageAad(entity.peerId, entity.id, entity.timestampMs)
+                    )
+                )
+            }
         ChatUiState(
             peerId = peerId,
-            peer = peer,
+            peer = peer?.let {
+                it.copy(
+                    lastMessagePreview = it.lastMessagePreview?.let { preview ->
+                        KeystoreManager.decryptLocalString(appContext, preview, previewAad(peerId))
+                    }
+                )
+            },
             messages = visible,
             selectedTtl = ttl,
             isDataChannelOpen = channelOpen,
@@ -98,7 +127,6 @@ class ChatViewModel(
     val statusNote: StateFlow<String?> = _statusNote.asStateFlow()
 
     init {
-        // Periodic TTL ticker: updates countdown UI and permanently purges expired SQLCipher rows.
         viewModelScope.launch(Dispatchers.IO) {
             while (true) {
                 val now = System.currentTimeMillis()
@@ -112,7 +140,6 @@ class ChatViewModel(
             }
         }
 
-        // Listen for incoming DataChannel messages whenever an active session targets this peer.
         viewModelScope.launch(Dispatchers.IO) {
             _activeSession.flatMapLatest { session ->
                 if (session != null && session.peerId == peerId) {
@@ -141,48 +168,94 @@ class ChatViewModel(
         val now = System.currentTimeMillis()
         val expiresAtMs = _selectedTtl.value.durationMs?.let { now + it }
         val messageId = UUID.randomUUID().toString()
-
-        val wirePayload = DataChannelPayload(
-            id = messageId,
-            senderId = localPeerId,
-            text = trimmed,
-            timestampMs = now,
-            expiresAtMs = expiresAtMs
-        )
-        val encoded = SignalJson.encodeToString(DataChannelPayload.serializer(), wirePayload)
-
-        val session = WebRtcSessionHolder.current()
-        val sentOverChannel = session != null &&
-            session.peerId == peerId &&
-            session.sendDataChannelMessage(encoded)
-
-        val deliveryState = if (sentOverChannel) {
-            MessageEntity.DELIVERY_SENT
-        } else {
-            MessageEntity.DELIVERY_LOCAL_ONLY
-        }
+        val counter = outgoingCounter.incrementAndGet()
 
         viewModelScope.launch(Dispatchers.IO) {
-            val entity = MessageEntity(
+            val peer = peerDao.getById(peerId)
+            val roomId = peer?.roomId ?: "room-$peerId"
+            val peerPubB64 = peer?.publicKeyB64
+
+            val wirePayload = DataChannelPayload(
                 id = messageId,
-                peerId = peerId,
                 senderId = localPeerId,
-                content = trimmed,
+                text = trimmed,
                 timestampMs = now,
-                expiresAtMs = expiresAtMs,
-                isOutgoing = true,
-                deliveryState = deliveryState
+                expiresAtMs = expiresAtMs
             )
-            messageDao.insert(entity)
+            val innerJson = SignalJson.encodeToString(DataChannelPayload.serializer(), wirePayload)
+
+            // Encrypt outbound DataChannel frame with ephemeral P-256 ECDH + AES-256-GCM.
+            val encodedForWire = if (!peerPubB64.isNullOrBlank()) {
+                runCatching {
+                    val aad = "$roomId|$localPeerId|$messageId|$now|${expiresAtMs ?: -1L}|$counter"
+                        .toByteArray(Charsets.UTF_8)
+                    val env = GhostCipher.encryptWithEphemeralEcdh(
+                        recipientPublicKeyB64 = peerPubB64,
+                        roomId = roomId,
+                        plaintext = innerJson.toByteArray(Charsets.UTF_8),
+                        aad = aad,
+                        counter = counter
+                    )
+                    val frame = DataChannelEncryptedFrame(
+                        id = messageId,
+                        roomId = roomId,
+                        senderId = localPeerId,
+                        timestampMs = now,
+                        expiresAtMs = expiresAtMs,
+                        counter = counter,
+                        envelope = env
+                    )
+                    SignalJson.encodeToString(DataChannelEncryptedFrame.serializer(), frame)
+                }.getOrNull()
+            } else {
+                null
+            }
+
+            val session = WebRtcSessionHolder.current()
+            val sentOverChannel = session != null &&
+                session.peerId == peerId &&
+                encodedForWire != null &&
+                session.sendDataChannelMessage(encodedForWire)
+
+            val deliveryState = if (sentOverChannel) {
+                MessageEntity.DELIVERY_SENT
+            } else {
+                MessageEntity.DELIVERY_LOCAL_ONLY
+            }
+
+            // Double-layer encryption at rest: AES-256-GCM envelope inside SQLCipher!
+            val sealedContent = KeystoreManager.encryptLocalString(
+                context = appContext,
+                plaintext = trimmed,
+                aad = messageAad(peerId, messageId, now)
+            )
+            val sealedPreview = KeystoreManager.encryptLocalString(
+                context = appContext,
+                plaintext = "Encrypted message",
+                aad = previewAad(peerId)
+            )
+
+            messageDao.insert(
+                MessageEntity(
+                    id = messageId,
+                    peerId = peerId,
+                    senderId = localPeerId,
+                    content = sealedContent,
+                    timestampMs = now,
+                    expiresAtMs = expiresAtMs,
+                    isOutgoing = true,
+                    deliveryState = deliveryState
+                )
+            )
             peerDao.updateLastMessage(
                 peerId = peerId,
-                preview = trimmed.take(80),
+                preview = sealedPreview,
                 timestampMs = now
             )
-            if (!sentOverChannel) {
-                _statusNote.value = "Saved locally (DataChannel offline until connected)."
+            _statusNote.value = if (!sentOverChannel) {
+                "Stored E2EE locally (DataChannel offline until connected)."
             } else {
-                _statusNote.value = null
+                null
             }
         }
     }
@@ -195,41 +268,64 @@ class ChatViewModel(
 
     private suspend fun handleIncomingDataChannelPayload(raw: String) {
         val now = System.currentTimeMillis()
-        val parsed = runCatching {
-            SignalJson.decodeFromString(DataChannelPayload.serializer(), raw)
-        }.getOrNull()
+        val encryptedFrame = runCatching {
+            SignalJson.decodeFromString(DataChannelEncryptedFrame.serializer(), raw)
+        }.getOrNull() ?: return // Reject unencrypted plaintext frames on the DataChannel (fail-closed).
 
-        val entity = if (parsed != null) {
-            if (parsed.expiresAtMs != null && parsed.expiresAtMs <= now) return
+        // Replay protection.
+        if (!seenMessageIds.add(encryptedFrame.id)) return
+        if (encryptedFrame.expiresAtMs != null && encryptedFrame.expiresAtMs <= now) return
+
+        val decryptedPayload = runCatching {
+            val localPriv = KeystoreManager.getOrCreateIdentityPrivateKey(appContext)
+            val localPub = KeystoreManager.getOrCreateIdentityPublicKey(appContext)
+            val plaintextBytes = GhostCipher.decryptWithEphemeralEcdh(
+                localPrivateKey = localPriv,
+                localPublicKeyBytes = localPub,
+                roomId = encryptedFrame.roomId,
+                envelope = encryptedFrame.envelope,
+                aad = encryptedFrame.buildAad()
+            )
+            val inner = String(plaintextBytes, Charsets.UTF_8)
+            GhostCipher.zeroize(plaintextBytes)
+            SignalJson.decodeFromString(DataChannelPayload.serializer(), inner)
+        }.getOrNull() ?: return // Reject tampered or wrongly-keyed frames silently.
+
+        val sealedContent = KeystoreManager.encryptLocalString(
+            context = appContext,
+            plaintext = decryptedPayload.text,
+            aad = messageAad(peerId, decryptedPayload.id, decryptedPayload.timestampMs)
+        )
+        val sealedPreview = KeystoreManager.encryptLocalString(
+            context = appContext,
+            plaintext = "Encrypted message",
+            aad = previewAad(peerId)
+        )
+
+        messageDao.insert(
             MessageEntity(
-                id = parsed.id,
+                id = decryptedPayload.id,
                 peerId = peerId,
-                senderId = parsed.senderId,
-                content = parsed.text,
-                timestampMs = parsed.timestampMs,
-                expiresAtMs = parsed.expiresAtMs,
+                senderId = decryptedPayload.senderId,
+                content = sealedContent,
+                timestampMs = decryptedPayload.timestampMs,
+                expiresAtMs = decryptedPayload.expiresAtMs,
                 isOutgoing = false,
                 deliveryState = MessageEntity.DELIVERY_SENT
             )
-        } else {
-            MessageEntity(
-                id = UUID.randomUUID().toString(),
-                peerId = peerId,
-                senderId = peerId,
-                content = raw,
-                timestampMs = now,
-                expiresAtMs = _selectedTtl.value.durationMs?.let { now + it },
-                isOutgoing = false,
-                deliveryState = MessageEntity.DELIVERY_SENT
-            )
-        }
-        messageDao.insert(entity)
+        )
         peerDao.updateLastMessage(
             peerId = peerId,
-            preview = entity.content.take(80),
-            timestampMs = entity.timestampMs
+            preview = sealedPreview,
+            timestampMs = decryptedPayload.timestampMs
         )
     }
+
+    private fun messageAad(peerId: String, msgId: String, ts: Long): String =
+        "msg|$peerId|$msgId|$ts"
+
+    private fun previewAad(peerId: String): String =
+        "preview|$peerId"
 
     class Factory(
         private val context: Context,

@@ -49,8 +49,8 @@ jobs:
 
       - name: Prepare named installable APK
         run: |
-          cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/GhostRoom-v1.0.0.apk
-          ls -lh app/build/outputs/apk/release/GhostRoom-v1.0.0.apk
+          cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/GhostRoom-v1.1.0.apk
+          ls -lh app/build/outputs/apk/release/GhostRoom-v1.1.0.apk
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
@@ -63,7 +63,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ghostroom-release-apk
-          path: app/build/outputs/apk/release/GhostRoom-v1.0.0.apk
+          path: app/build/outputs/apk/release/GhostRoom-v1.1.0.apk
           if-no-files-found: error
 
       - name: Publish GitHub Release with APK
@@ -71,15 +71,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v1.0.0"
+          TAG="v1.1.0"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
           fi
-          APK_PATH="app/build/outputs/apk/release/GhostRoom-v1.0.0.apk"
+          APK_PATH="app/build/outputs/apk/release/GhostRoom-v1.1.0.apk"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_PATH" --clobber
           else
             gh release create "$TAG" "$APK_PATH" \
               --title "GhostRoom $TAG" \
-              --notes "Signed, R8-optimized installable Android APK (Android 10–17, minSdk 29, compileSdk/targetSdk 37). Tap GhostRoom-v1.0.0.apk below to download and install on your phone."
+              --notes "Hardened E2EE Android APK (Android 10–17, minSdk 29, compileSdk/targetSdk 37). StrongBox/TEE AES-256-GCM, SQLCipher 4 + secure_delete + AES-256-GCM column envelope, Ephemeral P-256 ECDH DataChannel chat, WebRTC FrameCryptor AES-GCM calls + DTLS-SRTP + encrypted RTP headers, TLS wss:// signaling encryption, auto-lock, and brute-force lockout/auto-wipe."
           fi

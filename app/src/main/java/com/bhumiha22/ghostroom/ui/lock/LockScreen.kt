@@ -193,7 +193,8 @@ fun LockScreen(
                     onUnlocked()
                 }
 
-                KeystoreManager.PinCheckResult.DECOY_WIPE -> {
+                KeystoreManager.PinCheckResult.DECOY_WIPE,
+                KeystoreManager.PinCheckResult.AUTO_WIPE_TRIGGERED -> {
                     // Execute the real key, preference, and SQLCipher DB wipe callback.
                     onDecoyWipe()
                     failedAttempts = 0
@@ -202,10 +203,21 @@ fun LockScreen(
                     stage = LockStage.DECOY_EMPTY
                 }
 
-                KeystoreManager.PinCheckResult.INVALID -> {
-                    failedAttempts += 1
+                KeystoreManager.PinCheckResult.LOCKED_OUT -> {
+                    val waitSec = KeystoreManager.getLockoutRemainingSeconds(context)
                     isBusy = false
-                    errorText = "Incorrect PIN ($failedAttempts)."
+                    errorText = "Too many attempts. Try again in ${waitSec}s."
+                }
+
+                KeystoreManager.PinCheckResult.INVALID -> {
+                    failedAttempts = KeystoreManager.getFailedPinAttempts(context)
+                    val waitSec = KeystoreManager.getLockoutRemainingSeconds(context)
+                    isBusy = false
+                    errorText = if (waitSec > 0) {
+                        "Incorrect PIN ($failedAttempts). Locked for ${waitSec}s."
+                    } else {
+                        "Incorrect PIN ($failedAttempts)."
+                    }
                 }
 
                 KeystoreManager.PinCheckResult.NOT_CONFIGURED -> {
@@ -232,7 +244,7 @@ fun LockScreen(
                     biometricAvailable = biometricAvailable,
                     isBusy = isBusy,
                     errorText = errorText,
-                    onConfigure = { primaryPin, decoyPin, enableBio ->
+                    onConfigure = { primaryPin, decoyPin, enableBio, autoWipe ->
                         isBusy = true
                         errorText = null
                         scope.launch {
@@ -242,7 +254,8 @@ fun LockScreen(
                                         context = context,
                                         primaryPin = primaryPin,
                                         decoyPin = decoyPin.ifBlank { null },
-                                        biometricEnabled = enableBio && biometricAvailable
+                                        biometricEnabled = enableBio && biometricAvailable,
+                                        autoWipeOnBruteForce = autoWipe
                                     )
                                 }
                             }
@@ -293,12 +306,13 @@ private fun VaultSetupView(
     biometricAvailable: Boolean,
     isBusy: Boolean,
     errorText: String?,
-    onConfigure: (primaryPin: String, decoyPin: String, enableBiometric: Boolean) -> Unit
+    onConfigure: (primaryPin: String, decoyPin: String, enableBiometric: Boolean, autoWipeOnBruteForce: Boolean) -> Unit
 ) {
     var primaryPin by remember { mutableStateOf("") }
     var confirmPin by remember { mutableStateOf("") }
     var decoyPin by remember { mutableStateOf("") }
     var bioEnabled by remember { mutableStateOf(biometricAvailable) }
+    var autoWipeEnabled by remember { mutableStateOf(false) }
     var showPins by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
 
@@ -457,6 +471,42 @@ private fun VaultSetupView(
             }
         }
 
+        Spacer(Modifier.height(12.dp))
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = GhostSurface,
+            border = BorderStroke(1.dp, GhostOutline),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        text = "Auto-wipe after 10 wrong PINs",
+                        style = MaterialTheme.typography.bodyLarge
+                    )
+                    Text(
+                        text = "Destroys keys and local DB on brute-force attempts.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = GhostTextMuted
+                    )
+                }
+                Switch(
+                    checked = autoWipeEnabled,
+                    onCheckedChange = { autoWipeEnabled = it },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = GhostBg,
+                        checkedTrackColor = GhostDanger
+                    )
+                )
+            }
+        }
+
         val displayedError = localError ?: errorText
         if (displayedError != null) {
             Spacer(Modifier.height(12.dp))
@@ -479,7 +529,7 @@ private fun VaultSetupView(
                     else -> null
                 }
                 if (localError == null) {
-                    onConfigure(primaryPin, decoyPin, bioEnabled)
+                    onConfigure(primaryPin, decoyPin, bioEnabled, autoWipeEnabled)
                 }
             },
             enabled = !isBusy,

@@ -10,25 +10,20 @@ import java.security.KeyStore
 import java.security.SecureRandom
 
 /**
- * Performs an irreversible cryptographic & storage wipe used by the Decoy PIN panic path
- * and explicit user panic actions.
+ * Performs an irreversible cryptographic & storage wipe used by the Decoy PIN path,
+ * optional brute-force auto-wipe, and explicit panic actions.
  */
 object KeyWipe {
 
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
 
-    /**
-     * Destroys active call/media state, closes and deletes the SQLCipher database (plus WAL/SHM/
-     * journal files after overwriting), removes AndroidKeyStore aliases, and clears preferences.
-     */
     fun wipeAll(context: Context): Boolean {
         val appContext = context.applicationContext
         var allSucceeded = true
 
-        // 1. Terminate any live WebRTC session and stop the call foreground service.
-        runCatching {
-            WebRtcSessionHolder.clearAndDispose()
-        }.onFailure { allSucceeded = false }
+        // 1. Terminate live WebRTC media/E2EE keys and stop foreground call service.
+        runCatching { WebRtcSessionHolder.clearAndDispose() }
+            .onFailure { allSucceeded = false }
 
         runCatching {
             val stopIntent = Intent(appContext, CallForegroundService::class.java).apply {
@@ -37,46 +32,40 @@ object KeyWipe {
             appContext.stopService(stopIntent)
         }.onFailure { allSucceeded = false }
 
-        // 2. Close the encrypted Room/SQLCipher instance without initializing a new one.
-        runCatching {
-            GhostDatabase.closeAndReset()
-        }.onFailure { allSucceeded = false }
+        // 2. Truncate WAL if open and close SQLCipher instance cleanly.
+        runCatching { GhostDatabase.checkpointAndClose() }
+            .onFailure { allSucceeded = false }
 
-        // 3. Overwrite & delete SQLCipher database and sidecar WAL/SHM/journal files.
+        // 3. Multi-pass overwrite (random + zero) and delete DB + WAL/SHM/journal sidecars.
         runCatching {
             val dbName = GhostDatabase.DATABASE_NAME
             val baseFile = appContext.getDatabasePath(dbName)
-            val candidates = listOf(
+            listOf(
                 baseFile,
                 File(baseFile.path + "-wal"),
                 File(baseFile.path + "-shm"),
                 File(baseFile.path + "-journal")
-            )
-            candidates.forEach { file ->
+            ).forEach { file ->
                 if (file.exists()) {
-                    overwriteFile(file)
-                    if (!file.delete()) {
-                        allSucceeded = false
-                    }
+                    overwriteFileTwoPass(file)
+                    if (!file.delete()) allSucceeded = false
                 }
             }
             appContext.deleteDatabase(dbName)
         }.onFailure { allSucceeded = false }
 
-        // 4. Delete all GhostRoom keys from the hardware/platform AndroidKeyStore.
+        // 4. Destroy all hardware/platform AndroidKeyStore entries.
         runCatching {
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             listOf(
                 KeystoreManager.MASTER_KEY_ALIAS,
                 KeystoreManager.IDENTITY_KEY_ALIAS
             ).forEach { alias ->
-                if (ks.containsAlias(alias)) {
-                    ks.deleteEntry(alias)
-                }
+                if (ks.containsAlias(alias)) ks.deleteEntry(alias)
             }
         }.onFailure { allSucceeded = false }
 
-        // 5. Clear vault preferences and app cache.
+        // 5. Clear vault preferences, cacheDir, and codeCacheDir.
         runCatching {
             appContext.getSharedPreferences(KeystoreManager.PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
@@ -85,20 +74,20 @@ object KeyWipe {
             appContext.deleteSharedPreferences(KeystoreManager.PREFS_NAME)
         }.onFailure { allSucceeded = false }
 
-        runCatching {
-            appContext.cacheDir?.deleteRecursively()
-        }
+        runCatching { appContext.cacheDir?.deleteRecursively() }
+        runCatching { appContext.codeCacheDir?.deleteRecursively() }
 
         return allSucceeded
     }
 
-    private fun overwriteFile(file: File) {
+    private fun overwriteFileTwoPass(file: File) {
         val length = file.length()
         if (length <= 0L) return
-        val maxOverwriteBytes = minOf(length, 2L * 1024L * 1024L)
+        val maxOverwriteBytes = minOf(length, 4L * 1024L * 1024L)
         val buffer = ByteArray(8192)
         val rng = SecureRandom()
-        runCatching {
+        try {
+            // Pass 1: cryptographic random bytes
             file.outputStream().use { out ->
                 var written = 0L
                 while (written < maxOverwriteBytes) {
@@ -109,7 +98,21 @@ object KeyWipe {
                 }
                 out.flush()
             }
+            // Pass 2: zeros
+            buffer.fill(0)
+            file.outputStream().use { out ->
+                var written = 0L
+                while (written < maxOverwriteBytes) {
+                    val chunk = minOf(buffer.size.toLong(), maxOverwriteBytes - written).toInt()
+                    out.write(buffer, 0, chunk)
+                    written += chunk
+                }
+                out.flush()
+            }
+        } catch (_: Exception) {
+            // Best effort before unlink.
+        } finally {
+            buffer.fill(0)
         }
-        buffer.fill(0)
     }
 }

@@ -233,11 +233,16 @@ fun CallScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = peerName,
                     style = MaterialTheme.typography.titleMedium,
                     color = GhostTextPrimary
+                )
+                Text(
+                    text = mediaState.frameEncryptionStatus,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (mediaState.isFrameEncryptionActive) GhostEmerald else GhostAmber
                 )
                 Text(
                     text = mediaState.statusMessage ?: mediaState.status.name,
