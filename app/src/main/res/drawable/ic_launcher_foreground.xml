@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimal shield + keyhole glyph -->
+    <path
+        android:fillColor="#38E8A3"
+        android:pathData="M54,24L32,33v18c0,14.5 9.4,28.1 22,33 12.6,-4.9 22,-18.5 22,-33V33L54,24zM54,77.7c-9.4,-4.4 -16,-15 -16,-26.7V37l16,-6.5L70,37v14C70,62.7 63.4,73.3 54,77.7z" />
+    <path
+        android:fillColor="#38E8A3"
+        android:pathData="M54,43a6,6 0 1,0 0,12 6,6 0 1,0 0,-12zM51,53h6l1.5,11h-9L51,53z" />
+</vector>

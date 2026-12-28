@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ghost_bg">#FF090C10</color>
+    <color name="ghost_surface">#FF11161D</color>
+    <color name="ghost_emerald">#FF38E8A3</color>
+</resources>
