@@ -65,7 +65,7 @@ object KeyWipe {
             }
         }.onFailure { allSucceeded = false }
 
-        // 5. Clear vault preferences, cacheDir, and codeCacheDir.
+        // 5. Clear vault preferences, diagnostic reports, cacheDir, and codeCacheDir.
         runCatching {
             appContext.getSharedPreferences(KeystoreManager.PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
@@ -74,6 +74,7 @@ object KeyWipe {
             appContext.deleteSharedPreferences(KeystoreManager.PREFS_NAME)
         }.onFailure { allSucceeded = false }
 
+        runCatching { com.bhumiha22.ghostroom.data.local.CrashReporter.clear(appContext) }
         runCatching { appContext.cacheDir?.deleteRecursively() }
         runCatching { appContext.codeCacheDir?.deleteRecursively() }
 

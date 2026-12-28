@@ -65,8 +65,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.bhumiha22.ghostroom.BuildConfig
 import com.bhumiha22.ghostroom.data.crypto.KeyVerificationStatus
 import com.bhumiha22.ghostroom.data.local.MessageEntity
+import com.bhumiha22.ghostroom.ui.settings.SecurityAndRelayDialog
 import com.bhumiha22.ghostroom.ui.theme.GhostAmber
 import com.bhumiha22.ghostroom.ui.theme.GhostAmberContainer
 import com.bhumiha22.ghostroom.ui.theme.GhostBg
@@ -104,6 +106,15 @@ fun ChatScreen(
     val listState = rememberLazyListState()
     var composerText by remember { mutableStateOf("") }
     var showTtlRow by remember { mutableStateOf(false) }
+    var showServerDialog by remember { mutableStateOf(false) }
+
+    if (showServerDialog) {
+        SecurityAndRelayDialog(
+            currentVersion = BuildConfig.VERSION_NAME,
+            onSaved = { viewModel.ensureChatSessionConnected(forceReconnect = true) },
+            onDismiss = { showServerDialog = false }
+        )
+    }
 
     LaunchedEffect(state.messages.size) {
         if (state.messages.isNotEmpty()) {
@@ -164,7 +175,7 @@ fun ChatScreen(
                             Text(
                                 text = when {
                                     state.isDataChannelOpen -> "ECDH + AES-256-GCM live • DTLS"
-                                    !state.serverConfigured -> "Offline • Set wss:// server in Shield Settings"
+                                    !state.serverConfigured -> "Offline • Tap here to set wss:// server"
                                     else -> "Connecting E2EE… Tap to retry"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
@@ -174,8 +185,9 @@ fun ChatScreen(
                                     else -> GhostTextMuted
                                 },
                                 modifier = Modifier.clickable {
-                                    if (!state.isDataChannelOpen) {
-                                        viewModel.ensureChatSessionConnected(forceReconnect = true)
+                                    when {
+                                        !state.serverConfigured -> showServerDialog = true
+                                        !state.isDataChannelOpen -> viewModel.ensureChatSessionConnected(forceReconnect = true)
                                     }
                                 }
                             )
@@ -328,10 +340,18 @@ fun ChatScreen(
                 ) {
                     AnimatedVisibility(visible = state.statusNote != null) {
                         Text(
-                            text = state.statusNote.orEmpty(),
+                            text = if (!state.serverConfigured) {
+                                "${state.statusNote.orEmpty()} (Tap to set up)"
+                            } else {
+                                state.statusNote.orEmpty()
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = GhostAmber,
-                            modifier = Modifier.padding(start = 4.dp, bottom = 6.dp)
+                            modifier = Modifier
+                                .padding(start = 4.dp, bottom = 6.dp)
+                                .clickable(enabled = !state.serverConfigured) {
+                                    showServerDialog = true
+                                }
                         )
                     }
 

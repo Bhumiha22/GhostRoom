@@ -233,33 +233,42 @@ class ChatViewModel(
             }
 
             val localPub = KeystoreManager.getOrCreateIdentityPublicKey(appContext)
-            val remotePub = GhostCipher.decodeB64(peer.publicKeyB64)
+            val remotePub = com.bhumiha22.ghostroom.data.crypto.PeerFingerprint.decodeKeySafe(peer.publicKeyB64)
             val sharedRoomId = peer.roomId.ifBlank {
                 GhostCipher.deriveDeterministicRoomId(localPub, remotePub)
             }
 
-            val signalingClient = SignalingClient()
-            val session = WebRtcSession(
-                context = appContext,
-                peerId = peerId,
-                roomId = sharedRoomId,
-                localPeerId = localPeerId,
-                signalingClient = signalingClient,
-                initialVideoEnabled = false,
-                dataOnly = true,
-                peerPublicKeyB64 = peer.publicKeyB64
-            )
-            WebRtcSessionHolder.set(session)
-            _activeSession.value = session
-            _statusNote.value = null
+            runCatching {
+                val signalingClient = SignalingClient()
+                val session = WebRtcSession(
+                    context = appContext,
+                    peerId = peerId,
+                    roomId = sharedRoomId,
+                    localPeerId = localPeerId,
+                    signalingClient = signalingClient,
+                    initialVideoEnabled = false,
+                    dataOnly = true,
+                    peerPublicKeyB64 = peer.publicKeyB64
+                )
+                WebRtcSessionHolder.set(session)
+                _activeSession.value = session
+                _statusNote.value = null
 
-            signalingClient.connect(effectiveUrl, sharedRoomId)
-            launch {
-                signalingClient.incoming.collect { message ->
-                    if (message.senderId != localPeerId) {
-                        session.handleRemoteSignal(message)
+                signalingClient.connect(effectiveUrl, sharedRoomId)
+                launch {
+                    signalingClient.incoming.collect { message ->
+                        if (message.senderId != localPeerId) {
+                            session.handleRemoteSignal(message)
+                        }
                     }
                 }
+            }.onFailure { err ->
+                com.bhumiha22.ghostroom.data.local.CrashReporter.recordHandledError(
+                    appContext,
+                    "ChatViewModel.connect",
+                    err
+                )
+                _statusNote.value = "Connection error: ${err.message ?: err.javaClass.simpleName}"
             }
         }
     }
@@ -298,7 +307,10 @@ class ChatViewModel(
             val localPub = KeystoreManager.getOrCreateIdentityPublicKey(appContext)
             val roomId = peer?.roomId?.takeIf { it.isNotBlank() }
                 ?: peer?.publicKeyB64?.let {
-                    GhostCipher.deriveDeterministicRoomId(localPub, GhostCipher.decodeB64(it))
+                    GhostCipher.deriveDeterministicRoomId(
+                        localPub,
+                        com.bhumiha22.ghostroom.data.crypto.PeerFingerprint.decodeKeySafe(it)
+                    )
                 }
                 ?: "room-$peerId"
             val peerPubB64 = peer?.publicKeyB64

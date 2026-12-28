@@ -164,7 +164,58 @@ class SignalingClient(
     }
 
     companion object {
+        private val probeClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectionSpecs(listOf(ConnectionSpec.RESTRICTED_TLS, ConnectionSpec.MODERN_TLS))
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(12, TimeUnit.SECONDS)
+                .build()
+        }
+
         fun isPlaceholderUrl(url: String): Boolean =
             url.isBlank() || url.contains(".local/") || url.endsWith(".local")
+
+        fun isLiveRelayUrl(url: String): Boolean {
+            val trimmed = url.trim()
+            return trimmed.startsWith("wss://") && !isPlaceholderUrl(trimmed)
+        }
+
+        /**
+         * Converts a `wss://host[:port]/path` signaling URL to `https://host[:port]/health`
+         * for zero-data connectivity checks. Returns null if invalid or placeholder.
+         */
+        fun buildHealthCheckUrl(wssUrl: String): String? {
+            val trimmed = wssUrl.trim()
+            if (!isLiveRelayUrl(trimmed)) return null
+            val withoutScheme = trimmed.removePrefix("wss://")
+            val authority = withoutScheme
+                .substringBefore("/")
+                .substringBefore("?")
+                .substringBefore("#")
+                .trim()
+            if (authority.isBlank() || authority.contains(" ")) return null
+            return "https://$authority/health"
+        }
+
+        /**
+         * Probes the relay's HTTPS `/health` endpoint without transmitting user or device data.
+         */
+        suspend fun probeServerHealth(wssUrl: String): Result<String> =
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    val trimmed = wssUrl.trim()
+                    require(trimmed.startsWith("wss://")) { "URL must start with wss://" }
+                    require(!isPlaceholderUrl(trimmed)) { "Replace the placeholder .local URL with your live relay." }
+                    val healthUrl = requireNotNull(buildHealthCheckUrl(trimmed)) { "Invalid server URL." }
+                    val request = Request.Builder().url(healthUrl).get().build()
+                    probeClient.newCall(request).execute().use { response ->
+                        if (response.isSuccessful) {
+                            "Connected ✓ (HTTP ${response.code}) — relay is awake and ready"
+                        } else {
+                            "Server reachable, HTTP ${response.code} — verify your relay /ws endpoint"
+                        }
+                    }
+                }
+            }
     }
 }

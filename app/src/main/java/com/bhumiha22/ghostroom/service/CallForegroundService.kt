@@ -30,14 +30,21 @@ class CallForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         ensureNotificationChannel(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            stopForegroundCompat()
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+
+        when (intent.action) {
             ACTION_HANGUP, ACTION_STOP -> {
                 WebRtcSessionHolder.current()?.hangup()
-                WebRtcSessionHolder.clearAndDispose()
+                WebRtcSessionHolder.clearAndDisposeAsync()
                 stopForegroundCompat()
                 stopSelf()
                 return START_NOT_STICKY
@@ -73,9 +80,9 @@ class CallForegroundService : Service() {
             }
 
             else -> {
-                val peerName = intent?.getStringExtra(EXTRA_PEER_NAME) ?: "Encrypted Peer"
-                val video = intent?.getBooleanExtra(EXTRA_VIDEO, false) ?: false
-                val relayOnly = intent?.getBooleanExtra(EXTRA_RELAY_ONLY, true) ?: true
+                val peerName = intent.getStringExtra(EXTRA_PEER_NAME) ?: "Encrypted Peer"
+                val video = intent.getBooleanExtra(EXTRA_VIDEO, false)
+                val relayOnly = intent.getBooleanExtra(EXTRA_RELAY_ONLY, false)
                 val notification = buildNotification(
                     peerName = peerName,
                     video = video,
@@ -83,27 +90,34 @@ class CallForegroundService : Service() {
                     muted = WebRtcSessionHolder.current()?.mediaState?.value?.isMuted ?: false
                 )
                 val fgsType = computeForegroundServiceType(video)
-                runCatching {
-                    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
-                }.onFailure {
-                    // Fallback to phoneCall type if mic/camera FGS start is rejected by OS state.
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        runCatching {
-                            ServiceCompat.startForeground(
-                                this,
-                                NOTIFICATION_ID,
-                                notification,
-                                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
-                            )
-                        }
-                    }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && fgsType == 0) {
+                    // Android 11+ (strictly enforced API 34+): never call startForeground without
+                    // a granted mic/camera runtime permission matching the manifest FGS type.
+                    stopSelf(startId)
+                    return START_NOT_STICKY
                 }
-                return START_STICKY
+                val promoted = runCatching {
+                    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+                }.onFailure { err ->
+                    com.bhumiha22.ghostroom.data.local.CrashReporter.recordHandledError(
+                        this,
+                        "CallFGS.startForeground",
+                        err
+                    )
+                }.isSuccess
+
+                if (!promoted) {
+                    // Never stay alive or return START_STICKY if startForeground failed, or Android
+                    // throws ForegroundServiceDidNotStartInTimeException.
+                    stopSelf(startId)
+                }
+                return START_NOT_STICKY
             }
         }
     }
 
     override fun onDestroy() {
+        isRunning = false
         stopForegroundCompat()
         super.onDestroy()
     }
@@ -122,7 +136,7 @@ class CallForegroundService : Service() {
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
         if (canNotify) {
-            manager.notify(NOTIFICATION_ID, notification)
+            runCatching { manager.notify(NOTIFICATION_ID, notification) }
         }
     }
 
@@ -184,13 +198,8 @@ class CallForegroundService : Service() {
 
     private fun computeForegroundServiceType(videoRequested: Boolean): Int {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
-            } else {
-                0
-            }
+            return 0
         }
-        var type = 0
         val hasMic = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.RECORD_AUDIO
@@ -199,21 +208,13 @@ class CallForegroundService : Service() {
             this,
             Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
-
-        if (hasMic) {
-            type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-        }
-        if (videoRequested && hasCamera) {
-            type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-        }
-        if (type == 0) {
-            type = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
-        }
-        return type
+        return resolveFgsType(hasMic = hasMic, hasCamera = hasCamera, videoRequested = videoRequested)
     }
 
     private fun stopForegroundCompat() {
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        runCatching {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
     }
 
     companion object {
@@ -230,22 +231,42 @@ class CallForegroundService : Service() {
         const val EXTRA_VIDEO = "extra_video"
         const val EXTRA_RELAY_ONLY = "extra_relay_only"
 
+        @Volatile
+        private var isRunning: Boolean = false
+
+        internal fun resolveFgsType(
+            hasMic: Boolean,
+            hasCamera: Boolean,
+            videoRequested: Boolean
+        ): Int {
+            var type = 0
+            if (hasMic) {
+                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            if (videoRequested && hasCamera) {
+                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            }
+            return type
+        }
+
         fun ensureNotificationChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val manager =
-                    context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                val existing = manager.getNotificationChannel(CHANNEL_ID)
-                if (existing == null) {
-                    val channel = NotificationChannel(
-                        CHANNEL_ID,
-                        context.getString(R.string.call_channel_name),
-                        NotificationManager.IMPORTANCE_HIGH
-                    ).apply {
-                        description = context.getString(R.string.call_channel_description)
-                        lockscreenVisibility = Notification.VISIBILITY_PRIVATE
-                        setSound(null, null)
+                runCatching {
+                    val manager =
+                        context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    val existing = manager.getNotificationChannel(CHANNEL_ID)
+                    if (existing == null) {
+                        val channel = NotificationChannel(
+                            CHANNEL_ID,
+                            context.getString(R.string.call_channel_name),
+                            NotificationManager.IMPORTANCE_HIGH
+                        ).apply {
+                            description = context.getString(R.string.call_channel_description)
+                            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+                            setSound(null, null)
+                        }
+                        manager.createNotificationChannel(channel)
                     }
-                    manager.createNotificationChannel(channel)
                 }
             }
         }
@@ -256,28 +277,51 @@ class CallForegroundService : Service() {
             video: Boolean,
             relayOnly: Boolean
         ) {
-            ensureNotificationChannel(context)
-            val intent = Intent(context, CallForegroundService::class.java).apply {
+            val appContext = context.applicationContext
+            // Never launch a mic/camera foreground service unless at least one matching runtime
+            // permission is already granted (prevents SecurityException on API 34–37).
+            val hasMic = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            val hasCamera = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                resolveFgsType(hasMic, hasCamera, video) == 0
+            ) {
+                return
+            }
+
+            ensureNotificationChannel(appContext)
+            val intent = Intent(appContext, CallForegroundService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_PEER_NAME, peerName)
                 putExtra(EXTRA_VIDEO, video)
                 putExtra(EXTRA_RELAY_ONLY, relayOnly)
             }
             runCatching {
-                ContextCompat.startForegroundService(context, intent)
+                ContextCompat.startForegroundService(appContext, intent)
+            }.onFailure { err ->
+                com.bhumiha22.ghostroom.data.local.CrashReporter.recordHandledError(
+                    appContext,
+                    "CallFGS.start",
+                    err
+                )
             }
         }
 
         fun hangup(context: Context) {
-            val intent = Intent(context, CallForegroundService::class.java).apply {
-                action = ACTION_HANGUP
+            val appContext = context.applicationContext
+            if (isRunning) {
+                val stopIntent = Intent(appContext, CallForegroundService::class.java)
+                runCatching {
+                    appContext.stopService(stopIntent)
+                }
             }
-            runCatching {
-                context.startService(intent)
-            }.onFailure {
-                WebRtcSessionHolder.current()?.hangup()
-                WebRtcSessionHolder.clearAndDispose()
-            }
+            WebRtcSessionHolder.current()?.hangup()
+            WebRtcSessionHolder.clearAndDisposeAsync()
         }
     }
 }

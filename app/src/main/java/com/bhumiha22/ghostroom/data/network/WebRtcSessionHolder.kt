@@ -1,13 +1,22 @@
 package com.bhumiha22.ghostroom.data.network
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import androidx.core.content.ContextCompat
 import com.bhumiha22.ghostroom.data.crypto.GhostCipher
 import com.bhumiha22.ghostroom.data.crypto.KeystoreManager
 import com.bhumiha22.ghostroom.data.crypto.PeerFingerprint
+import com.bhumiha22.ghostroom.data.local.CrashReporter
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -157,15 +166,28 @@ class WebRtcSession(
     private var videoCapturer: CameraVideoCapturer? = null
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
     private var audioFocusRequest: AudioFocusRequest? = null
+    private var selectedCaptureWidth: Int = 1280
+    private var selectedCaptureHeight: Int = 720
+    private var selectedCaptureFps: Int = 30
 
     private var frameKeyProvider: FrameCryptorKeyProvider? = null
-    private val frameCryptors = mutableListOf<FrameCryptor>()
+    private val frameCryptors = CopyOnWriteArrayList<FrameCryptor>()
 
     init {
-        initializeEngine(
-            initialVideoEnabled = !dataOnly && initialVideoEnabled,
-            initialRelayOnly = effectiveInitialRelayOnly
-        )
+        try {
+            initializeEngine(
+                initialVideoEnabled = !dataOnly && initialVideoEnabled,
+                initialRelayOnly = effectiveInitialRelayOnly
+            )
+        } catch (err: Throwable) {
+            CrashReporter.recordHandledError(appContext, "WebRtcSession.init", err)
+            _mediaState.update {
+                it.copy(
+                    status = CallConnectionStatus.FAILED,
+                    statusMessage = "Call engine error: ${err.message ?: err.javaClass.simpleName}"
+                )
+            }
+        }
     }
 
     private fun initializeEngine(initialVideoEnabled: Boolean, initialRelayOnly: Boolean) {
@@ -173,58 +195,84 @@ class WebRtcSession(
 
         val factoryBuilder = PeerConnectionFactory.builder()
         if (!dataOnly) {
-            val egl = runCatching { EglBase.create() }.getOrNull() ?: run {
-                _mediaState.update {
-                    it.copy(
-                        status = CallConnectionStatus.FAILED,
-                        statusMessage = "Graphics context unavailable"
-                    )
+            val egl = runCatching { EglBase.create() }.onFailure { err ->
+                CrashReporter.recordHandledError(appContext, "WebRtcSession.egl", err)
+            }.getOrNull()
+            if (egl != null) {
+                eglBase = egl
+                runCatching {
+                    val encoderFactory = DefaultVideoEncoderFactory(egl.eglBaseContext, true, true)
+                    val decoderFactory = DefaultVideoDecoderFactory(egl.eglBaseContext)
+                    factoryBuilder
+                        .setVideoEncoderFactory(encoderFactory)
+                        .setVideoDecoderFactory(decoderFactory)
+                }.onFailure { err ->
+                    CrashReporter.recordHandledError(appContext, "WebRtcSession.videoCodec", err)
                 }
-                return
             }
-            eglBase = egl
-            val encoderFactory = DefaultVideoEncoderFactory(egl.eglBaseContext, true, true)
-            val decoderFactory = DefaultVideoDecoderFactory(egl.eglBaseContext)
-            factoryBuilder
-                .setVideoEncoderFactory(encoderFactory)
-                .setVideoDecoderFactory(decoderFactory)
         }
         val pcFactory = factoryBuilder.createPeerConnectionFactory()
         factory = pcFactory
 
         val rtcConfig = buildRtcConfig(initialRelayOnly)
         val pc = pcFactory.createPeerConnection(rtcConfig, peerConnectionObserver)
+            ?: error("Unable to create WebRTC PeerConnection.")
         peerConnection = pc
 
         setupEndToEndKeys()
 
         // Single negotiated bidirectional DataChannel shared by both peers.
-        val dcInit = DataChannel.Init().apply {
-            ordered = true
-            negotiated = true
-            id = 0
-        }
-        pc?.createDataChannel("ghost_chat", dcInit)?.also { channel ->
-            attachDataChannel(channel)
+        runCatching {
+            val dcInit = DataChannel.Init().apply {
+                ordered = true
+                negotiated = true
+                id = 0
+            }
+            pc.createDataChannel("ghost_chat", dcInit)?.also { channel ->
+                attachDataChannel(channel)
+            }
+        }.onFailure { err ->
+            CrashReporter.recordHandledError(appContext, "WebRtcSession.dataChannel", err)
         }
 
         if (!dataOnly) {
-            val audioConstraints = MediaConstraints().apply {
-                mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
-                mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
-                mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
-                mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
-            }
-            val aSource = pcFactory.createAudioSource(audioConstraints)
-            audioSource = aSource
-            localAudioTrack = pcFactory.createAudioTrack("ghost_audio_$localPeerId", aSource).also {
-                it.setEnabled(true)
-                val sender = pc?.addTrack(it, listOf("ghost_stream"))
-                attachSenderFrameCryptor(sender)
+            val hasMic = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasMic) {
+                runCatching {
+                    val audioConstraints = MediaConstraints().apply {
+                        mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+                        mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+                        mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+                        mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+                    }
+                    val aSource = pcFactory.createAudioSource(audioConstraints)
+                    audioSource = aSource
+                    localAudioTrack = pcFactory.createAudioTrack("ghost_audio_$localPeerId", aSource).also {
+                        it.setEnabled(true)
+                        val sender = pc.addTrack(it, listOf("ghost_stream"))
+                        attachSenderFrameCryptor(sender)
+                    }
+                }.onFailure { err ->
+                    CrashReporter.recordHandledError(appContext, "WebRtcSession.audioTrack", err)
+                }
+            } else {
+                _mediaState.update {
+                    it.copy(statusMessage = "Microphone permission denied — listen-only mode")
+                }
             }
 
             if (initialVideoEnabled) {
-                startCameraInternal()
+                runCatching {
+                    startCameraInternal()
+                }.onFailure { err ->
+                    CrashReporter.recordHandledError(appContext, "WebRtcSession.cameraInit", err)
+                    _mediaState.update {
+                        it.copy(statusMessage = "Camera unavailable — continuing with audio")
+                    }
+                }
             }
 
             configureAudioRouting(speakerOn = initialVideoEnabled)
@@ -346,6 +394,8 @@ class WebRtcSession(
                 }
             }
             GhostCipher.zeroize(sharedSecret, pairSalt)
+        }.onFailure { err ->
+            CrashReporter.recordHandledError(appContext, "WebRtcSession.e2eeKeys", err)
         }
     }
 
@@ -374,6 +424,8 @@ class WebRtcSession(
                 }
             }
             frameCryptors += cryptor
+        }.onFailure { err ->
+            CrashReporter.recordHandledError(appContext, "WebRtcSession.senderCryptor", err)
         }
     }
 
@@ -392,6 +444,8 @@ class WebRtcSession(
             cryptor.setKeyIndex(0)
             cryptor.setEnabled(true)
             frameCryptors += cryptor
+        }.onFailure { err ->
+            CrashReporter.recordHandledError(appContext, "WebRtcSession.receiverCryptor", err)
         }
     }
 
@@ -523,15 +577,30 @@ class WebRtcSession(
     fun setCameraEnabled(enabled: Boolean) {
         if (disposed.get() || dataOnly) return
         if (enabled) {
+            val hasCamera = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasCamera) {
+                _mediaState.update { it.copy(statusMessage = "Camera permission required for video") }
+                return
+            }
             if (videoCapturer == null) {
-                startCameraInternal()
+                runCatching { startCameraInternal() }
+                    .onFailure { err ->
+                        CrashReporter.recordHandledError(appContext, "WebRtcSession.enableCamera", err)
+                        _mediaState.update { it.copy(statusMessage = "Unable to start camera on this device") }
+                    }
             } else {
-                runCatching { videoCapturer?.startCapture(1280, 720, 30) }
-                localVideoTrack?.setEnabled(true)
+                runCatching { videoCapturer?.startCapture(selectedCaptureWidth, selectedCaptureHeight, selectedCaptureFps) }
+                    .onFailure { err ->
+                        CrashReporter.recordHandledError(appContext, "WebRtcSession.resumeCamera", err)
+                    }
+                runCatching { localVideoTrack?.setEnabled(true) }
             }
         } else {
             runCatching { videoCapturer?.stopCapture() }
-            localVideoTrack?.setEnabled(false)
+            runCatching { localVideoTrack?.setEnabled(false) }
         }
         _mediaState.update {
             it.copy(
@@ -543,13 +612,15 @@ class WebRtcSession(
 
     fun switchCamera() {
         val capturer = videoCapturer ?: return
-        capturer.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
-            override fun onCameraSwitchDone(isFrontCamera: Boolean) {
-                _mediaState.update { it.copy(isFrontCamera = isFrontCamera) }
-            }
+        runCatching {
+            capturer.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
+                override fun onCameraSwitchDone(isFrontCamera: Boolean) {
+                    _mediaState.update { it.copy(isFrontCamera = isFrontCamera) }
+                }
 
-            override fun onCameraSwitchError(errorDescription: String?) = Unit
-        })
+                override fun onCameraSwitchError(errorDescription: String?) = Unit
+            })
+        }
     }
 
     fun setRelayOnly(relayOnly: Boolean) {
@@ -626,7 +697,7 @@ class WebRtcSession(
             is SignalMessage.Hangup -> {
                 _incomingCall.value = null
                 if (!dataOnly) {
-                    hangup(notifyPeer = false)
+                    hangupAsync(notifyPeer = false)
                 }
             }
 
@@ -708,12 +779,30 @@ class WebRtcSession(
                 signalingClient.send(SignalMessage.Hangup(roomId = roomId, senderId = localPeerId))
             }
         }
-        _mediaState.update { it.copy(status = CallConnectionStatus.ENDED) }
+        detachMediaState()
         dispose()
     }
 
-    fun dispose() {
-        if (!disposed.compareAndSet(false, true)) return
+    fun hangupAsync(notifyPeer: Boolean = true) {
+        if (notifyPeer) {
+            runCatching {
+                signalingClient.send(SignalMessage.Hangup(roomId = roomId, senderId = localPeerId))
+            }
+        }
+        detachMediaState()
+        closeSignalingImmediately()
+        disposeScope.launch {
+            // Allow Compose SurfaceViewRenderer sinks to detach and release before native teardown.
+            delay(150L)
+            dispose()
+        }
+    }
+
+    internal fun closeSignalingImmediately() {
+        runCatching { signalingClient.disconnect() }
+    }
+
+    private fun detachMediaState() {
         _mediaState.update {
             it.copy(
                 status = CallConnectionStatus.ENDED,
@@ -724,8 +813,14 @@ class WebRtcSession(
                 eglBaseContext = null
             )
         }
-        frameCryptors.forEach { runCatching { it.dispose() } }
+    }
+
+    fun dispose() {
+        if (!disposed.compareAndSet(false, true)) return
+        detachMediaState()
+        val cryptorsToDispose = frameCryptors.toList()
         frameCryptors.clear()
+        cryptorsToDispose.forEach { runCatching { it.dispose() } }
         runCatching { frameKeyProvider?.dispose() }
         frameKeyProvider = null
 
@@ -767,32 +862,78 @@ class WebRtcSession(
     private fun startCameraInternal() {
         val pcFactory = factory ?: return
         val egl = eglBase ?: return
+        val hasCamera = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasCamera) return
+
         val enumerator: CameraEnumerator = Camera2Enumerator(appContext)
         val deviceNames = enumerator.deviceNames
         val frontName = deviceNames.firstOrNull { enumerator.isFrontFacing(it) }
         val selected = frontName ?: deviceNames.firstOrNull() ?: return
         val capturer = enumerator.createCapturer(selected, null) ?: return
-        val helper = SurfaceTextureHelper.create("GhostCaptureThread", egl.eglBaseContext)
-        val source = pcFactory.createVideoSource(false)
-        capturer.initialize(helper, appContext, source.capturerObserver)
-        runCatching { capturer.startCapture(1280, 720, 30) }
 
-        val track = pcFactory.createVideoTrack("ghost_video_$localPeerId", source)
-        track.setEnabled(true)
-        val sender = peerConnection?.addTrack(track, listOf("ghost_stream"))
-        attachSenderFrameCryptor(sender)
+        val supported = runCatching { enumerator.getSupportedFormats(selected) }.getOrNull().orEmpty()
+        val chosen = pickCaptureFormat(supported)
+        selectedCaptureWidth = chosen.first
+        selectedCaptureHeight = chosen.second
+        selectedCaptureFps = chosen.third
 
-        videoCapturer = capturer
-        surfaceTextureHelper = helper
-        videoSource = source
-        localVideoTrack = track
-        _mediaState.update {
-            it.copy(
-                isFrontCamera = selected == frontName,
-                localVideoTrack = track,
-                isCameraEnabled = true
-            )
+        var helper: SurfaceTextureHelper? = null
+        var source: VideoSource? = null
+        var track: VideoTrack? = null
+        try {
+            helper = SurfaceTextureHelper.create("GhostCaptureThread", egl.eglBaseContext)
+            source = pcFactory.createVideoSource(false)
+            capturer.initialize(helper, appContext, source.capturerObserver)
+            val started = runCatching {
+                capturer.startCapture(selectedCaptureWidth, selectedCaptureHeight, selectedCaptureFps)
+            }.isSuccess
+            if (!started) {
+                selectedCaptureWidth = 640
+                selectedCaptureHeight = 480
+                selectedCaptureFps = 24
+                capturer.startCapture(selectedCaptureWidth, selectedCaptureHeight, selectedCaptureFps)
+            }
+
+            track = pcFactory.createVideoTrack("ghost_video_$localPeerId", source)
+            track.setEnabled(true)
+            val sender = peerConnection?.addTrack(track, listOf("ghost_stream"))
+            attachSenderFrameCryptor(sender)
+
+            videoCapturer = capturer
+            surfaceTextureHelper = helper
+            videoSource = source
+            localVideoTrack = track
+            _mediaState.update {
+                it.copy(
+                    isFrontCamera = selected == frontName,
+                    localVideoTrack = track,
+                    isCameraEnabled = true
+                )
+            }
+        } catch (err: Throwable) {
+            runCatching { capturer.stopCapture() }
+            runCatching { capturer.dispose() }
+            runCatching { track?.dispose() }
+            runCatching { source?.dispose() }
+            runCatching { helper?.dispose() }
+            throw err
         }
+    }
+
+    private fun pickCaptureFormat(
+        formats: List<org.webrtc.CameraEnumerationAndroid.CaptureFormat>
+    ): Triple<Int, Int, Int> {
+        if (formats.isEmpty()) return Triple(1280, 720, 30)
+        val hd = formats.firstOrNull { it.width == 1280 && it.height == 720 }
+        if (hd != null) return Triple(1280, 720, 30.coerceAtMost((hd.framerate.max / 1000).coerceAtLeast(15)))
+        val vga = formats.firstOrNull { it.width == 640 && it.height == 480 }
+        if (vga != null) return Triple(640, 480, 24.coerceAtMost((vga.framerate.max / 1000).coerceAtLeast(15)))
+        val best = formats.minByOrNull { kotlin.math.abs(it.width * it.height - 1280 * 720) } ?: return Triple(640, 480, 24)
+        val fps = (best.framerate.max / 1000).coerceIn(15, 30)
+        return Triple(best.width, best.height, fps)
     }
 
     private open class SimpleSdpObserver : org.webrtc.SdpObserver {
@@ -804,14 +945,19 @@ class WebRtcSession(
 
     companion object {
         private val factoryInitialized = AtomicBoolean(false)
+        private val factoryInitLock = Any()
+        private val disposeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         private fun ensureFactoryInitialized(appContext: Context) {
-            if (factoryInitialized.compareAndSet(false, true)) {
+            if (factoryInitialized.get()) return
+            synchronized(factoryInitLock) {
+                if (factoryInitialized.get()) return
                 PeerConnectionFactory.initialize(
                     PeerConnectionFactory.InitializationOptions.builder(appContext)
                         .setEnableInternalTracer(false)
                         .createInitializationOptions()
                 )
+                factoryInitialized.set(true)
             }
         }
 
@@ -844,6 +990,8 @@ class WebRtcSession(
 }
 
 object WebRtcSessionHolder {
+    private val disposeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     @Volatile
     private var activeSession: WebRtcSession? = null
 
@@ -854,10 +1002,15 @@ object WebRtcSessionHolder {
 
     fun set(session: WebRtcSession?) {
         val previous = activeSession
-        if (previous != null && previous !== session) {
-            previous.dispose()
-        }
         activeSession = session
+        if (previous != null && previous !== session) {
+            previous.closeSignalingImmediately()
+            // Defer native teardown briefly so any mounted SurfaceViewRenderer detaches cleanly.
+            disposeScope.launch {
+                delay(150L)
+                previous.dispose()
+            }
+        }
     }
 
     fun stashPendingOfferSdp(sdp: String?) {
@@ -875,5 +1028,18 @@ object WebRtcSessionHolder {
         val session = activeSession
         activeSession = null
         session?.dispose()
+    }
+
+    fun clearAndDisposeAsync() {
+        pendingIncomingOfferSdp = null
+        val session = activeSession
+        activeSession = null
+        if (session != null) {
+            session.closeSignalingImmediately()
+            disposeScope.launch {
+                delay(150L)
+                session.dispose()
+            }
+        }
     }
 }

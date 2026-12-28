@@ -4,7 +4,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,9 +25,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Call
-import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -39,19 +40,12 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -61,7 +55,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -70,27 +63,24 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.bhumiha22.ghostroom.BuildConfig
 import com.bhumiha22.ghostroom.data.crypto.KeyVerificationStatus
 import com.bhumiha22.ghostroom.data.crypto.KeyWipe
 import com.bhumiha22.ghostroom.data.crypto.KeystoreManager
-import com.bhumiha22.ghostroom.data.crypto.TurnConfig
 import com.bhumiha22.ghostroom.data.local.GhostDatabase
 import com.bhumiha22.ghostroom.data.local.PeerEntity
 import com.bhumiha22.ghostroom.data.network.AppUpdateInfo
 import com.bhumiha22.ghostroom.data.network.AppUpdater
+import com.bhumiha22.ghostroom.data.network.SignalingClient
 import com.bhumiha22.ghostroom.data.network.UpdateCheckResult
+import com.bhumiha22.ghostroom.ui.settings.SecurityAndRelayDialog
 import com.bhumiha22.ghostroom.ui.theme.GhostAmber
 import com.bhumiha22.ghostroom.ui.theme.GhostAmberContainer
 import com.bhumiha22.ghostroom.ui.theme.GhostBg
 import com.bhumiha22.ghostroom.ui.theme.GhostDanger
-import com.bhumiha22.ghostroom.ui.theme.GhostDangerContainer
 import com.bhumiha22.ghostroom.ui.theme.GhostEmerald
 import com.bhumiha22.ghostroom.ui.theme.GhostEmeraldContainer
 import com.bhumiha22.ghostroom.ui.theme.GhostOutline
@@ -124,6 +114,9 @@ fun ChatsScreen(
     var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var showUpdateDialog by remember { mutableStateOf(false) }
     var updateStatusText by remember { mutableStateOf<String?>(null) }
+    var serverConfigured by remember(context) {
+        mutableStateOf(SignalingClient.isLiveRelayUrl(KeystoreManager.getSignalingUrl(context)))
+    }
 
     LaunchedEffect(Unit) {
         AppUpdater.cleanupOldDownloads(context)
@@ -163,7 +156,11 @@ fun ChatsScreen(
                     }
                 }
             },
+            onSaved = {
+                serverConfigured = SignalingClient.isLiveRelayUrl(KeystoreManager.getSignalingUrl(context))
+            },
             onDismiss = {
+                serverConfigured = SignalingClient.isLiveRelayUrl(KeystoreManager.getSignalingUrl(context))
                 updateStatusText = null
                 showSecurityDialog = false
             },
@@ -201,7 +198,7 @@ fun ChatsScreen(
                             Column {
                                 Text("GhostRoom", style = MaterialTheme.typography.titleLarge)
                                 Text(
-                                    text = "v${BuildConfig.VERSION_NAME} • E2EE • Tap for settings",
+                                    text = "v${BuildConfig.VERSION_NAME} • E2EE",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = GhostEmerald
                                 )
@@ -209,6 +206,13 @@ fun ChatsScreen(
                         }
                     },
                     actions = {
+                        IconButton(onClick = { showSecurityDialog = true }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Settings,
+                                contentDescription = "Server, security & updates",
+                                tint = if (serverConfigured) GhostTextSecondary else GhostAmber
+                            )
+                        }
                         IconButton(onClick = onOpenPair) {
                             Icon(
                                 imageVector = Icons.Rounded.QrCode2,
@@ -225,6 +229,64 @@ fun ChatsScreen(
                         }
                     }
                 )
+
+                // Prominent signaling server status banner right on ChatsScreen
+                Surface(
+                    color = if (serverConfigured) GhostEmeraldContainer.copy(alpha = 0.55f) else GhostAmberContainer,
+                    border = BorderStroke(
+                        1.dp,
+                        if (serverConfigured) GhostEmerald.copy(alpha = 0.45f) else GhostAmber.copy(alpha = 0.65f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { showSecurityDialog = true }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (serverConfigured) Icons.Rounded.CloudDone else Icons.Rounded.CloudOff,
+                            contentDescription = null,
+                            tint = if (serverConfigured) GhostEmerald else GhostAmber,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (serverConfigured) {
+                                    "Relay Server Configured"
+                                } else {
+                                    "Signaling Server Not Set"
+                                },
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (serverConfigured) GhostEmerald else GhostAmber,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = if (serverConfigured) {
+                                    "Tap to test connection, TURN relay, or updates"
+                                } else {
+                                    "Add your wss:// relay URL to connect chats & calls"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = GhostTextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = if (serverConfigured) "TEST" else "SET UP",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (serverConfigured) GhostEmerald else GhostAmber,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
 
                 // Automatic in-app update banner whenever a newer GitHub Release exists
                 AnimatedVisibility(visible = availableUpdate != null) {
@@ -450,257 +512,6 @@ private fun AppUpdateDialog(
         dismissButton = {
             TextButton(enabled = !downloading, onClick = onDismiss) {
                 Text("Later", color = GhostTextSecondary)
-            }
-        }
-    )
-}
-
-@Composable
-private fun SecurityAndRelayDialog(
-    currentVersion: String,
-    updateStatusText: String?,
-    onCheckUpdate: () -> Unit,
-    onDismiss: () -> Unit,
-    onPanicWipe: () -> Unit
-) {
-    val context = LocalContext.current
-    val hardwareLabel = remember(context) { KeystoreManager.getSecurityHardwareLabel(context) }
-    var displayName by remember { mutableStateOf(KeystoreManager.getLocalDisplayName(context)) }
-    var signalingUrl by remember { mutableStateOf(KeystoreManager.getSignalingUrl(context)) }
-    val existingTurn = remember(context) { KeystoreManager.getTurnConfig(context) }
-    var turnUrl by remember { mutableStateOf(existingTurn.url) }
-    var turnUser by remember { mutableStateOf(existingTurn.username) }
-    var turnPass by remember { mutableStateOf(existingTurn.credential) }
-    var autoLockSec by remember { mutableIntStateOf(KeystoreManager.getAutoLockTimeoutSeconds(context)) }
-    var autoWipe by remember { mutableStateOf(KeystoreManager.isAutoWipeEnabled(context)) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
-    var confirmWipe by remember { mutableStateOf(false) }
-
-    val fieldColors = OutlinedTextFieldDefaults.colors(
-        focusedBorderColor = GhostEmerald,
-        unfocusedBorderColor = GhostOutline,
-        focusedTextColor = GhostTextPrimary,
-        unfocusedTextColor = GhostTextPrimary,
-        cursorColor = GhostEmerald,
-        focusedContainerColor = GhostBg,
-        unfocusedContainerColor = GhostBg
-    )
-
-    if (confirmWipe) {
-        AlertDialog(
-            onDismissRequest = { confirmWipe = false },
-            containerColor = GhostSurfaceElevated,
-            title = { Text("Destroy Vault Permanently?", color = GhostDanger) },
-            text = {
-                Text(
-                    "This immediately overwrites and deletes the SQLCipher database, WAL/SHM files, AndroidKeyStore keys, and all local preferences.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = GhostTextPrimary
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = onPanicWipe,
-                    colors = ButtonDefaults.buttonColors(containerColor = GhostDanger)
-                ) {
-                    Text("Wipe Everything")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmWipe = false }) {
-                    Text("Cancel", color = GhostTextSecondary)
-                }
-            }
-        )
-        return
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = GhostSurfaceElevated,
-        icon = {
-            Icon(
-                imageVector = Icons.Rounded.Shield,
-                contentDescription = null,
-                tint = GhostEmerald
-            )
-        },
-        title = { Text("Security & Updates", color = GhostTextPrimary) },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = GhostEmeraldContainer,
-                    border = BorderStroke(1.dp, GhostEmerald.copy(alpha = 0.4f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Text("Active Encryption Stack", style = MaterialTheme.typography.labelLarge, color = GhostEmerald)
-                        Text("• Keystore: $hardwareLabel", style = MaterialTheme.typography.labelSmall, color = GhostTextPrimary)
-                        Text("• Storage: SQLCipher 4 + secure_delete + AES-256-GCM envelope", style = MaterialTheme.typography.labelSmall, color = GhostTextPrimary)
-                        Text("• Chat: Ephemeral P-256 ECDH + HKDF-SHA256 + AES-256-GCM", style = MaterialTheme.typography.labelSmall, color = GhostTextPrimary)
-                        Text("• Calls: FrameCryptor AES-GCM + DTLS-SRTP + Enc RTP headers", style = MaterialTheme.typography.labelSmall, color = GhostTextPrimary)
-                        Text("• Network: TLS wss:// enforced • Cleartext blocked", style = MaterialTheme.typography.labelSmall, color = GhostTextPrimary)
-                    }
-                }
-
-                OutlinedButton(
-                    onClick = onCheckUpdate,
-                    border = BorderStroke(1.dp, GhostEmerald.copy(alpha = 0.6f)),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = GhostEmerald),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Rounded.SystemUpdate, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Check for Updates (v$currentVersion)")
-                }
-                if (updateStatusText != null) {
-                    Text(
-                        text = updateStatusText,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = GhostEmerald
-                    )
-                }
-
-                OutlinedTextField(
-                    value = displayName,
-                    onValueChange = { if (it.length <= 32) displayName = it },
-                    label = { Text("Your Name") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
-                    colors = fieldColors,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Text("Auto-Lock Timeout", style = MaterialTheme.typography.labelLarge)
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    listOf(0 to "Now", 30 to "30s", 120 to "2m", 300 to "5m").forEach { (sec, label) ->
-                        FilterChip(
-                            selected = autoLockSec == sec,
-                            onClick = { autoLockSec = sec },
-                            label = { Text(label, fontFamily = FontFamily.Monospace) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = GhostEmeraldContainer,
-                                selectedLabelColor = GhostEmerald
-                            )
-                        )
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Auto-wipe after 10 wrong PINs", style = MaterialTheme.typography.bodyMedium, color = GhostTextPrimary)
-                    Switch(
-                        checked = autoWipe,
-                        onCheckedChange = { autoWipe = it },
-                        colors = SwitchDefaults.colors(checkedThumbColor = GhostBg, checkedTrackColor = GhostDanger)
-                    )
-                }
-
-                OutlinedTextField(
-                    value = signalingUrl,
-                    onValueChange = { signalingUrl = it; errorMsg = null },
-                    label = { Text("Signaling URL (wss:// only)") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri),
-                    colors = fieldColors,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                OutlinedTextField(
-                    value = turnUrl,
-                    onValueChange = { turnUrl = it; errorMsg = null },
-                    label = { Text("TURN Relay (turns:/turn:)") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri),
-                    colors = fieldColors,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (turnUrl.isNotBlank()) {
-                    OutlinedTextField(
-                        value = turnUser,
-                        onValueChange = { turnUser = it },
-                        label = { Text("TURN Username") },
-                        singleLine = true,
-                        colors = fieldColors,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = turnPass,
-                        onValueChange = { turnPass = it },
-                        label = { Text("TURN Password") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        colors = fieldColors,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                if (errorMsg != null) {
-                    Text(errorMsg!!, style = MaterialTheme.typography.labelSmall, color = GhostDanger)
-                }
-
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = GhostDangerContainer,
-                    border = BorderStroke(1.dp, GhostDanger.copy(alpha = 0.5f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { confirmWipe = true }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
-                    ) {
-                        Icon(Icons.Rounded.DeleteForever, contentDescription = null, tint = GhostDanger, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Panic Wipe Keys & DB Now", color = GhostDanger, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val outcome = runCatching {
-                        if (displayName.isNotBlank()) {
-                            KeystoreManager.setLocalDisplayName(context, displayName)
-                        }
-                        KeystoreManager.setSignalingUrl(context, signalingUrl)
-                        KeystoreManager.setTurnConfig(
-                            context,
-                            TurnConfig(url = turnUrl, username = turnUser, credential = turnPass)
-                        )
-                        KeystoreManager.setAutoLockTimeoutSeconds(context, autoLockSec)
-                        KeystoreManager.setAutoWipeEnabled(context, autoWipe)
-                    }
-                    outcome.onSuccess { onDismiss() }
-                        .onFailure { errorMsg = it.message ?: "Invalid server settings." }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = GhostEmerald, contentColor = GhostBg)
-            ) {
-                Text("Save")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Close", color = GhostTextSecondary)
             }
         }
     )

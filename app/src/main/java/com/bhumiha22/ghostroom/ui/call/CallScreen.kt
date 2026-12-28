@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -32,8 +31,11 @@ import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -53,11 +55,15 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.bhumiha22.ghostroom.BuildConfig
+import com.bhumiha22.ghostroom.data.local.CrashReporter
 import com.bhumiha22.ghostroom.data.network.CallConnectionStatus
+import com.bhumiha22.ghostroom.ui.settings.SecurityAndRelayDialog
 import com.bhumiha22.ghostroom.ui.theme.GhostAmber
 import com.bhumiha22.ghostroom.ui.theme.GhostBg
 import com.bhumiha22.ghostroom.ui.theme.GhostDanger
@@ -73,13 +79,15 @@ import org.webrtc.EglBase
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoTrack
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Full-screen encrypted WebRTC call UI.
  * Collects [CallViewModel.mediaState] (sourced from `WebRtcSessionHolder.current()?.mediaState`),
- * embeds remote and local [SurfaceViewRenderer] via [AndroidView] with explicit lifecycle
- * disposal, guards `CAMERA` and `POST_NOTIFICATIONS` (API 33+) permissions, exposes relay-only
- * IP toggle, and wires hangup to `CallForegroundService`.
+ * embeds remote and local [SurfaceViewRenderer] via [AndroidView] with crash-safe EGL/sink
+ * disposal, guards `CAMERA` and `POST_NOTIFICATIONS` (API 33+) permissions, surfaces clear
+ * error/server-setup recovery actions instead of crashing, and wires hangup to
+ * `CallForegroundService`.
  */
 @Composable
 fun CallScreen(
@@ -94,16 +102,17 @@ fun CallScreen(
     )
     val mediaState by viewModel.mediaState.collectAsState()
     val peerName by viewModel.peerDisplayName.collectAsState()
+    val serverMissing by viewModel.serverMissing.collectAsState()
 
     var pendingCameraEnable by remember { mutableStateOf(false) }
+    var isEnding by remember { mutableStateOf(false) }
+    var showServerDialog by remember { mutableStateOf(false) }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) {
-            if (pendingCameraEnable) {
-                viewModel.setCameraEnabled(true)
-            }
+        if (granted && pendingCameraEnable) {
+            viewModel.setCameraEnabled(true)
         }
         pendingCameraEnable = false
     }
@@ -119,6 +128,24 @@ fun CallScreen(
         viewModel.ensureSessionStarted(
             context = context,
             initialVideoEnabled = initialVideo && cameraGranted
+        )
+    }
+
+    if (showServerDialog) {
+        SecurityAndRelayDialog(
+            currentVersion = BuildConfig.VERSION_NAME,
+            onSaved = {
+                val cameraGranted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+                viewModel.ensureSessionStarted(
+                    context = context,
+                    initialVideoEnabled = initialVideo && cameraGranted,
+                    forceRetry = true
+                )
+            },
+            onDismiss = { showServerDialog = false }
         )
     }
 
@@ -155,7 +182,8 @@ fun CallScreen(
         }
     }
 
-    val eglContext = mediaState.eglBaseContext
+    val eglContext = if (isEnding) null else mediaState.eglBaseContext
+    val avatarInitials = peerName.trim().take(2).uppercase().ifBlank { "GR" }
 
     Box(
         modifier = Modifier
@@ -182,7 +210,10 @@ fun CallScreen(
                     ),
                 contentAlignment = Alignment.Center
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 28.dp)
+                ) {
                     Box(
                         modifier = Modifier
                             .size(112.dp)
@@ -192,7 +223,7 @@ fun CallScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = peerName.take(2).uppercase(),
+                            text = avatarInitials,
                             style = MaterialTheme.typography.headlineMedium,
                             color = GhostEmerald
                         )
@@ -211,15 +242,70 @@ fun CallScreen(
                             CallConnectionStatus.CONNECTED -> formatCallDuration(mediaState.callDurationSeconds)
                             CallConnectionStatus.RECONNECTING -> "Reconnecting relay…"
                             CallConnectionStatus.ENDED -> "Call ended"
-                            CallConnectionStatus.FAILED -> "Connection failed"
+                            CallConnectionStatus.FAILED -> if (serverMissing) "Server not configured" else "Unable to start call"
                         },
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (mediaState.status == CallConnectionStatus.CONNECTED) {
-                            GhostEmerald
-                        } else {
-                            GhostTextSecondary
+                        color = when (mediaState.status) {
+                            CallConnectionStatus.CONNECTED -> GhostEmerald
+                            CallConnectionStatus.FAILED -> GhostAmber
+                            else -> GhostTextSecondary
                         }
                     )
+
+                    if (mediaState.status == CallConnectionStatus.FAILED) {
+                        Spacer(Modifier.height(16.dp))
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = GhostSurfaceElevated,
+                            border = BorderStroke(1.dp, GhostAmber.copy(alpha = 0.55f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = mediaState.statusMessage ?: "Call could not be initialized on this device.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = GhostTextPrimary,
+                                    textAlign = TextAlign.Center
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Button(
+                                        onClick = { showServerDialog = true },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = GhostEmerald,
+                                            contentColor = GhostBg
+                                        )
+                                    ) {
+                                        Text(
+                                            text = if (serverMissing) "Set Server URL" else "Server / Error Info",
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                    if (!serverMissing) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                val cameraGranted = ContextCompat.checkSelfPermission(
+                                                    context,
+                                                    Manifest.permission.CAMERA
+                                                ) == PackageManager.PERMISSION_GRANTED
+                                                viewModel.ensureSessionStarted(
+                                                    context = context,
+                                                    initialVideoEnabled = initialVideo && cameraGranted,
+                                                    forceRetry = true
+                                                )
+                                            },
+                                            border = BorderStroke(1.dp, GhostOutline)
+                                        ) {
+                                            Text("Retry", color = GhostTextPrimary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -378,8 +464,11 @@ fun CallScreen(
                         .clip(CircleShape)
                         .background(GhostDanger)
                         .clickable {
-                            viewModel.hangup(context)
-                            onCallEnded()
+                            if (!isEnding) {
+                                isEnding = true
+                                viewModel.hangup(context)
+                                onCallEnded()
+                            }
                         },
                     contentAlignment = Alignment.Center
                 ) {
@@ -433,9 +522,9 @@ private fun CallControlButton(
 }
 
 /**
- * Lifecycle-safe wrapper around WebRTC [SurfaceViewRenderer].
- * Initializes once per [eglBaseContext], attaches/detaches [videoTrack] sinks cleanly,
- * and clears/releases the native surface on disposal to avoid EGL leaks or crashes.
+ * Crash-safe wrapper around WebRTC [SurfaceViewRenderer].
+ * Guards EGL initialization and double-release, detaches [videoTrack] sinks cleanly before
+ * releasing the native surface, and degrades gracefully instead of crashing if EGL init fails.
  */
 @Composable
 private fun WebRtcSurfaceRenderer(
@@ -446,25 +535,35 @@ private fun WebRtcSurfaceRenderer(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val released = remember(eglBaseContext) { AtomicBoolean(false) }
+
     val renderer = remember(context, eglBaseContext) {
-        SurfaceViewRenderer(context).apply {
-            init(eglBaseContext, null)
-            setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-            setEnableHardwareScaler(true)
-            setMirror(mirror)
-            if (isOverlay) {
-                setZOrderMediaOverlay(true)
+        runCatching {
+            SurfaceViewRenderer(context).apply {
+                init(eglBaseContext, null)
+                setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                setEnableHardwareScaler(true)
+                setMirror(mirror)
+                if (isOverlay) {
+                    setZOrderMediaOverlay(true)
+                }
             }
-        }
-    }
+        }.onFailure { err ->
+            CrashReporter.recordHandledError(context, "CallScreen.surfaceInit", err)
+        }.getOrNull()
+    } ?: return
 
     DisposableEffect(renderer, mirror) {
-        renderer.setMirror(mirror)
+        if (!released.get()) {
+            runCatching { renderer.setMirror(mirror) }
+        }
         onDispose { }
     }
 
     DisposableEffect(renderer, videoTrack) {
-        runCatching { videoTrack?.addSink(renderer) }
+        if (!released.get()) {
+            runCatching { videoTrack?.addSink(renderer) }
+        }
         onDispose {
             runCatching { videoTrack?.removeSink(renderer) }
         }
@@ -472,8 +571,10 @@ private fun WebRtcSurfaceRenderer(
 
     DisposableEffect(renderer) {
         onDispose {
-            runCatching { renderer.clearImage() }
-            runCatching { renderer.release() }
+            if (released.compareAndSet(false, true)) {
+                runCatching { renderer.clearImage() }
+                runCatching { renderer.release() }
+            }
         }
     }
 

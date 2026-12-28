@@ -1,14 +1,19 @@
 package com.bhumiha22.ghostroom
 
+import android.content.pm.ServiceInfo
 import com.bhumiha22.ghostroom.data.crypto.GhostCipher
+import com.bhumiha22.ghostroom.data.local.CrashReporter
 import com.bhumiha22.ghostroom.data.network.AppUpdater
 import com.bhumiha22.ghostroom.data.network.DataChannelPayload
 import com.bhumiha22.ghostroom.data.network.PairingInvite
 import com.bhumiha22.ghostroom.data.network.SignalJson
 import com.bhumiha22.ghostroom.data.network.SignalMessage
+import com.bhumiha22.ghostroom.data.network.SignalingClient
+import com.bhumiha22.ghostroom.service.CallForegroundService
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -91,5 +96,59 @@ class SignalMessageTest {
         )
         val raw = SignalJson.encodeToString(DataChannelPayload.serializer(), payload)
         assertEquals(payload, SignalJson.decodeFromString(DataChannelPayload.serializer(), raw))
+    }
+
+    @Test
+    fun signalingClient_buildsHttpsHealthUrlAndRejectsPlaceholderOrCleartext() {
+        assertEquals(
+            "https://my-relay.onrender.com/health",
+            SignalingClient.buildHealthCheckUrl("wss://my-relay.onrender.com/ws")
+        )
+        assertEquals(
+            "https://relay.example.org:8443/health",
+            SignalingClient.buildHealthCheckUrl("wss://relay.example.org:8443/ws?room=abc")
+        )
+        assertNull(SignalingClient.buildHealthCheckUrl("wss://signal.ghostroom.local/ws"))
+        assertNull(SignalingClient.buildHealthCheckUrl("ws://insecure.example.org/ws"))
+        assertFalse(SignalingClient.isLiveRelayUrl("wss://signal.ghostroom.local/ws"))
+        assertTrue(SignalingClient.isLiveRelayUrl("wss://my-relay.onrender.com/ws"))
+    }
+
+    @Test
+    fun crashReporter_redactsUrlsAndInvites() {
+        val err = IllegalStateException("Failed wss://secret.relay.app/ws and ghostroom://p/abc123")
+        val report = CrashReporter.formatReport(
+            tag = "CallVM",
+            throwable = err,
+            versionName = "1.4.0",
+            sdkInt = 35,
+            nowMs = 1_700_000_000_000L
+        )
+        assertTrue(report.contains("v1.4.0 (API 35) [CallVM]"))
+        assertTrue(report.contains("wss://<redacted>"))
+        assertTrue(report.contains("ghostroom://<redacted>"))
+        assertFalse(report.contains("secret.relay.app"))
+        assertFalse(report.contains("abc123"))
+    }
+
+    @Test
+    fun callForegroundService_resolvesOnlyGrantedMicAndCameraTypes() {
+        assertEquals(0, CallForegroundService.resolveFgsType(hasMic = false, hasCamera = false, videoRequested = true))
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            CallForegroundService.resolveFgsType(hasMic = true, hasCamera = false, videoRequested = true)
+        )
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            CallForegroundService.resolveFgsType(hasMic = true, hasCamera = true, videoRequested = false)
+        )
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
+            CallForegroundService.resolveFgsType(hasMic = true, hasCamera = true, videoRequested = true)
+        )
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
+            CallForegroundService.resolveFgsType(hasMic = false, hasCamera = true, videoRequested = true)
+        )
     }
 }
